@@ -141,7 +141,6 @@ impl<Meta: Default + Sync> NodeStore<Meta> {
         )
     }
 
-    #[inline]
     pub fn prefetch_node(&self, nw: Idx, ne: Idx, sw: Idx, se: Idx) {
         self.inner.prefetch_bucket(compute_hash(nw, ne, sw, se));
     }
@@ -277,7 +276,6 @@ impl<Meta: Default + Sync> NodeStoreRef<'_, Meta> {
         result
     }
 
-    #[inline]
     pub fn prefetch_node(&self, nw: Idx, ne: Idx, sw: Idx, se: Idx) {
         self.base.prefetch_node(nw, ne, sw, se);
     }

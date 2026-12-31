@@ -879,13 +879,20 @@ impl BiExecutorThread<'_> {
                 }
                 let child_key = (data.arr0[i], data.arr1[i]);
                 let parent = BiTask { entry_idx: parent_entry_idx, size_log2 };
-                match self.request_child(child_key, parent, waiting_cnt, &mut biased, &mut registered)? {
-                    ChildResult::Ready((a, b)) => {
+                match self.request_child(child_key, parent, waiting_cnt, &mut biased, &mut registered) {
+                    Some(ChildResult::Ready((a, b))) => {
                         data.mask9_waiting &= !(1 << i);
                         data.arr0[i] = a;
                         data.arr1[i] = b;
                     }
-                    ChildResult::Pending => {}
+                    Some(ChildResult::Pending) => {}
+                    None => {
+                        if biased {
+                            let sub = WAITING_BIAS - registered;
+                            waiting_cnt.fetch_sub(sub, Ordering::AcqRel);
+                        }
+                        return None;
+                    }
                 }
             }
             if biased {
@@ -922,13 +929,20 @@ impl BiExecutorThread<'_> {
             }
             let child_key = (data.arr0[i], data.arr1[i]);
             let parent = BiTask { entry_idx: parent_entry_idx, size_log2 };
-            match self.request_child(child_key, parent, waiting_cnt, &mut biased, &mut registered)? {
-                ChildResult::Ready((a, b)) => {
+            match self.request_child(child_key, parent, waiting_cnt, &mut biased, &mut registered) {
+                Some(ChildResult::Ready((a, b))) => {
                     data.mask4_waiting &= !(1 << i);
                     data.arr0[i] = a;
                     data.arr1[i] = b;
                 }
-                ChildResult::Pending => {}
+                Some(ChildResult::Pending) => {}
+                None => {
+                    if biased {
+                        let sub = WAITING_BIAS - registered;
+                        waiting_cnt.fetch_sub(sub, Ordering::AcqRel);
+                    }
+                    return None;
+                }
             }
         }
         if biased {

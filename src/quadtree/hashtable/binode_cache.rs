@@ -59,7 +59,6 @@ impl BinodeCache {
         }
     }
 
-    #[inline]
     fn hash(&self, key: (Idx, Idx)) -> usize {
         let mut h = (u64::from(key.0) << 32) | u64::from(key.1);
         h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
