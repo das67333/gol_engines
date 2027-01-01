@@ -340,7 +340,7 @@ impl<E: HashtableSlot> ConcurrentHashTable<E> {
         }
     }
 
-    /// Prefetch the bucket head for `hash` on x86-64. Has no effect on other architectures.
+    /// Prefetch the bucket head for `hash`.
     pub(super) fn prefetch_bucket(&self, hash: usize) {
         #[cfg(target_arch = "x86_64")]
         unsafe {
