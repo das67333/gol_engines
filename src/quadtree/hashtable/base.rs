@@ -340,10 +340,7 @@ impl<E: HashtableSlot> ConcurrentHashTable<E> {
         }
     }
 
-    /// Get a reference to the entry at the given `Idx`.
-    ///
-    /// # Panics (debug)
-    /// If `idx == NULL_IDX` or its chunk is not yet claimed.
+    /// Prefetch the bucket head for `hash` on x86-64. Has no effect on other architectures.
     pub(super) fn prefetch_bucket(&self, hash: usize) {
         #[cfg(target_arch = "x86_64")]
         unsafe {
@@ -355,6 +352,11 @@ impl<E: HashtableSlot> ConcurrentHashTable<E> {
         let _ = hash;
     }
 
+    /// Get a reference to the entry at `idx`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx` refers to an unclaimed or out-of-bounds chunk. This includes [`NULL_IDX`].
     pub(crate) fn get(&self, idx: Idx) -> &E {
         // TODO: assert_ne!(idx, NULL_IDX, "get(NULL_IDX)");
         let cid = chunk_id(idx);

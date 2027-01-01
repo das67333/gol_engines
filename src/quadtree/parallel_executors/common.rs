@@ -48,13 +48,13 @@
 //!
 //! ## `waiting_cnt` synchronization
 //!
-//! The payload's waiting counter is an atomic u16 manipulated lock-free
-//! with a bias trick: the owner adds [`WAITING_BIAS`] before scanning its
-//! children, increments by one for every dependency it registers, and
-//! subtracts the bias after the scan. Notifiers do `fetch_sub(1)`. The bias
-//! prevents a notifier from reaching zero while the owner is mid-scan; the
-//! thread that observes the counter become zero (either the owner upon
-//! `fetch_sub(BIAS)` or the last notifier) re-queues the parent task.
+//! Before trying to register the first dependency, the owner adds [`WAITING_BIAS`]
+//! to `waiting_cnt`. Each notification decrements the counter by one. The bias
+//! keeps these notifications from waking the parent while the scan is in progress.
+//!
+//! The owner counts registrations locally. On every exit from a biased scan,
+//! including an interrupted StreamLife scan, it subtracts `WAITING_BIAS - registered`.
+//! This leaves exactly the number of outstanding notifications.
 
 use super::super::{
     LEAF_SIZE, LEAF_SIZE_LOG2, algorithm,
