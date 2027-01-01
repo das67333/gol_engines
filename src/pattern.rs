@@ -98,7 +98,7 @@ impl Pattern {
     ///
     /// # Arguments
     /// * `approx_size_log2` - An optional hint for the approximate size of the
-    ///   pattern. If provided, the internal [`KIVMap`] pre-allocates blank nodes
+    ///   pattern. If provided, the internal `KIVMap` pre-allocates blank nodes
     ///   up to that size to speed up future access.
     #[must_use] 
     pub fn new(approx_size_log2: Option<SizeLog2>) -> Self {

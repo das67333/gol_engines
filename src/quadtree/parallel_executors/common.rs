@@ -49,12 +49,12 @@
 //! ## `waiting_cnt` synchronization
 //!
 //! The payload's waiting counter is an atomic u16 manipulated lock-free
-//! with a bias trick: the owner adds [`WAITING_BIAS`] before scanning its
-//! children, increments by one for every dependency it registers, and
-//! subtracts the bias after the scan. Notifiers do `fetch_sub(1)`. The bias
+//! with a bias trick: the owner adds [`WAITING_BIAS`] before the first
+//! registration attempt, counts registrations locally, and subtracts
+//! `WAITING_BIAS - registered` after the scan. Notifiers do `fetch_sub(1)`. The bias
 //! prevents a notifier from reaching zero while the owner is mid-scan; the
 //! thread that observes the counter become zero (either the owner upon
-//! `fetch_sub(BIAS)` or the last notifier) re-queues the parent task.
+//! finishing the scan or the last notifier) re-queues the parent task.
 
 use super::super::{
     LEAF_SIZE, LEAF_SIZE_LOG2, algorithm,

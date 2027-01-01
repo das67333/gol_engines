@@ -7,12 +7,12 @@
 //! Each [`QuadTreeNode`] represents either:
 //! - **Internal node**: 4 children (nw, ne, sw, se) forming a 2×2 block.
 //! - **Leaf node**: 8×8 grid of cells encoded in `nw` and `ne` fields;
-//!   `sw` and `se` are zero (the leaf marker — see [`Self::is_leaf`]).
+//!   `sw` and `se` are zero (the leaf marker — see [`QuadTreeNode::is_leaf`]).
 //!
 //! ## Processing State
 //!
 //! Nodes track their computation state via the `status` field.
-//! See `hashlife_executor` module for the complete state machine diagram.
+//! See the [`status`](super::status) module for the complete state machine diagram.
 //!
 //! ## Cache Field
 //!

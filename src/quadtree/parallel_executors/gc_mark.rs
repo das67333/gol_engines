@@ -2,7 +2,7 @@
 //!
 //! Each thread walks a private DFS stack and shares surplus subtrees with thieves.
 //! `fetch_or(GC_MARK)` claims nodes not already marked. Must run
-//! before [`GcSweepExecutor`] and after all executor threads have joined.
+//! before [`GcSweepExecutor`](super::GcSweepExecutor) and after all executor threads have joined.
 
 use super::super::{
     LEAF_SIZE_LOG2,

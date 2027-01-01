@@ -2,7 +2,7 @@
 //!
 //! `is_dead(entry)` returns `true` for entries to recycle in shared batches
 //! and `false` for survivors kept in the chain. The callback may reset
-//! live entries as a side effect. Must run after [`GcMarkExecutor`] and after all
+//! live entries as a side effect. Must run after [`GcMarkExecutor`](super::GcMarkExecutor) and after all
 //! executor threads have joined.
 
 use crate::quadtree::hashtable::{

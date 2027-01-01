@@ -11,9 +11,9 @@ use num_bigint::BigInt;
 
 /// Implementation of [StreamLife algorithm](https://conwaylife.com/wiki/StreamLife).
 ///
-/// Built on top of [`HashLifeEngine`]. Uses a static hashtable for caching
+/// Built on top of [`HashLifeEngine`](crate::HashLifeEngine). Uses a static hashtable for caching
 /// results of `update_binode` function.
-/// Has the same minimum field size as [`HashLifeEngine`]: 16x16 cells.
+/// Has the same minimum field size as [`HashLifeEngine`](crate::HashLifeEngine): 16x16 cells.
 pub struct StreamLifeEngine {
     pub(super) base: HashLifeEngine<u64>,
     // streamlife-specific

@@ -28,7 +28,7 @@
 //! appropriately.
 //!
 //! Dependents-list and `waiting_cnt` synchronization mirror the `HashLife`
-//! executor — see [`super::hashlife_executor`] module docs for the full state
+//! executor — see [`super::common`] module docs for the full state
 //! machine. The bit-flag state machine on `n.status` is shared across both
 //! engines.
 
@@ -134,8 +134,8 @@ struct BiWork {
     /// Used in Phase Recursive only.
     mask4_waiting: u32,
     /// Hash-result scratch for Phases Solitonic / Base.
-    ///   Phase Solitonic: `hash_results`[0] = i1 (for idx.0), `hash_results`[1] = i2 (for idx.1).
-    ///   Phase Base: `hash_results`[0] = i3 (for the merged node stored in arr0[0]).
+    ///   Phase Solitonic: `hash_results[0]` = i1 (for idx.0), `hash_results[1]` = i2 (for idx.1).
+    ///   Phase Base: `hash_results[0]` = i3 (for the merged node stored in `arr0[0]`).
     hash_results: [Idx; 2],
     /// Bitmask of pending `HashLife` results for Phases Solitonic / Base.
     /// Solitonic uses bits 0,1; Base uses bit 0 only.

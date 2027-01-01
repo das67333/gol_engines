@@ -77,7 +77,7 @@ impl StreamLifeExecutor<'_> {
     }
 }
 
-// Cancellation may interrupt a binode's scan before its final bias subtraction.
+// An interrupted scan commits its registrations before recovery checks for ready tasks.
 fn normalize_waiting(counter: &AtomicU16) -> u16 {
     let count = counter.load(Ordering::Relaxed);
     let count = if count >= WAITING_BIAS { count - WAITING_BIAS } else { count };

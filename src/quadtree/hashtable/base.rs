@@ -102,8 +102,8 @@ union PtrOrValue<V: Copy> {
 /// Dual-purpose cache field storing either processing data (pointer) or
 /// a computed result (value). Thread-safe interior mutability via [`UnsafeCell`].
 ///
-/// Used by both [`QuadTreeNode`] (caches `Idx` results) and
-/// [`CacheEntry`] (caches `(Idx, Idx)` binode results).
+/// Used by both [`QuadTreeNode`](crate::quadtree::node::QuadTreeNode) (caches `Idx` results) and
+/// [`CacheEntry`](super::CacheEntry) (caches `(Idx, Idx)` binode results).
 ///
 /// Concurrent access is coordinated by the status state machine of the
 /// surrounding node/entry (see the `quadtree::status` module docs):
@@ -340,10 +340,7 @@ impl<E: HashtableSlot> ConcurrentHashTable<E> {
         }
     }
 
-    /// Get a reference to the entry at the given `Idx`.
-    ///
-    /// # Panics (debug)
-    /// If `idx == NULL_IDX` or its chunk is not yet claimed.
+    /// Prefetch the bucket head for `hash`.
     pub(super) fn prefetch_bucket(&self, hash: usize) {
         #[cfg(target_arch = "x86_64")]
         unsafe {
@@ -355,6 +352,10 @@ impl<E: HashtableSlot> ConcurrentHashTable<E> {
         let _ = hash;
     }
 
+    /// Get a reference to the entry at the given `Idx`.
+    ///
+    /// # Panics
+    /// If `idx == NULL_IDX` or its chunk is out of bounds or not yet claimed.
     pub(crate) fn get(&self, idx: Idx) -> &E {
         // TODO: assert_ne!(idx, NULL_IDX, "get(NULL_IDX)");
         let cid = chunk_id(idx);
