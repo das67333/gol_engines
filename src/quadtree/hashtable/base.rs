@@ -102,8 +102,8 @@ union PtrOrValue<V: Copy> {
 /// Dual-purpose cache field storing either processing data (pointer) or
 /// a computed result (value). Thread-safe interior mutability via [`UnsafeCell`].
 ///
-/// Used by both [`QuadTreeNode`] (caches `Idx` results) and
-/// [`CacheEntry`] (caches `(Idx, Idx)` binode results).
+/// [`QuadTreeNode`](crate::quadtree::node::QuadTreeNode) caches an `Idx` result.
+/// [`CacheEntry`](super::CacheEntry) caches an `(Idx, Idx)` binode result.
 ///
 /// Concurrent access is coordinated by the status state machine of the
 /// surrounding node/entry (see the `quadtree::status` module docs):
