@@ -37,7 +37,7 @@ mod recovery;
 use super::{
     super::{
         LEAF_SIZE_LOG2, algorithm,
-        hashtable::{BinodeCache, BinodeCacheRef, Idx, NodeStoreRef},
+        hashtable::{CacheEntry, Idx, NodeStoreRef},
         lanes::LaneCode,
         sharded_statistics::{ExecutionStatistics, set_current_execution_stats, record_last_victim_steal, take_current_execution_stats, Ticks, record_task_duration, record_steal, MetricKind, record_status_claim_fail, record_status_claim_success, record_metric},
         spin::Spinner,
@@ -167,14 +167,15 @@ impl<'a> StreamLifeExecutor<'a> {
         let bicache = &self.engine.bicache;
 
         // Look up root entry
-        let root_idx = bicache.entry(self.biroot);
-        let root_status = bicache.get(root_idx).status();
+        let root_idx = bicache.entry(self.biroot, self.size_log2, 0);
+        let root = bicache.get(root_idx, self.size_log2);
+        let root_status = root.status();
 
         if is_finished(root_status) {
-            return Some(bicache.get(root_idx).payload().get_value());
+            return Some(root.payload().get_value());
         }
         if paused.is_none() {
-            assert!(start_processing_entry(bicache, root_idx, smallvec![]));
+            assert!(start_processing_entry(root, smallvec![]));
         } else {
             assert_eq!(root_status.load(Ordering::Relaxed), status::PENDING);
         }
@@ -220,7 +221,6 @@ impl<'a> StreamLifeExecutor<'a> {
                     parking: &parking,
                     parker,
                     engine: self.engine,
-                    bicache_ref: bicache.create_ref(thread_idx),
                     node_ref: self.engine.base.mem.create_ref(thread_idx),
                     root_status,
                     thread_idx,
@@ -253,7 +253,7 @@ impl<'a> StreamLifeExecutor<'a> {
         #[cfg(feature = "statistics")]
         println!("{total_stats}");
 
-        Some(bicache.get(root_idx).payload().get_value())
+        Some(root.payload().get_value())
     }
 
     /// Drop orphaned `HashProcessingData<Dependent>` (`HashLife` nodes) and
@@ -262,9 +262,7 @@ impl<'a> StreamLifeExecutor<'a> {
     /// PENDING slots own a live box at that point.
     pub fn discard_pending(engine: &StreamLifeEngine) {
         // Binode entries
-        let bicache = &engine.bicache;
-        bicache.for_each_idx(|idx| {
-            let entry = bicache.get(idx);
+        engine.bicache.for_each_entry(|entry| {
             let status = entry.status().load(Ordering::Relaxed);
             if status == status::PENDING {
                 // SAFETY: PENDING owns the original Box pointer; all workers have joined.
@@ -306,7 +304,6 @@ struct BiExecutorThread<'a> {
     parking: &'a Parking,
     parker: Parker,
     engine: &'a StreamLifeEngine,
-    bicache_ref: BinodeCacheRef<'a>,
     node_ref: NodeStoreRef<'a, LaneCode>,
     root_status: &'a AtomicU8,
     thread_idx: usize,
@@ -440,7 +437,7 @@ impl BiExecutorThread<'_> {
     }
 
     fn cancelled(&self) -> bool {
-        self.engine.base.mem.should_stop() || self.bicache_ref.exceeds_load_factor()
+        self.engine.base.mem.should_stop() || self.engine.bicache.exceeds_load_factor()
     }
 
     fn pop_local_task(&self) -> Option<ReadyTask> {
@@ -488,7 +485,7 @@ impl BiExecutorThread<'_> {
 
     /// Process a single binode task: drive its phase machine.
     fn process_bi_task(&self, task: BiTask) {
-        let entry = self.bicache_ref.get(task.entry_idx);
+        let entry = self.engine.bicache.get(task.entry_idx, task.size_log2);
         let status = entry.status();
         let mut guard = ProcessingGuard::new(status, MetricKind::ProcessTask);
         // SAFETY: ACTIVE keeps the payload alive and exclusively owns its work state.
@@ -836,8 +833,8 @@ impl BiExecutorThread<'_> {
                 Some(ChildResult::Pending)
             };
         }
-        let child_idx = self.bicache_ref.entry(key);
-        let child_entry = self.bicache_ref.get(child_idx);
+        let child_idx = self.engine.bicache.entry(key, size_log2, self.thread_idx);
+        let child_entry = self.engine.bicache.get(child_idx, size_log2);
         if is_finished(child_entry.status()) {
             return Some(ChildResult::Ready(child_entry.payload().get_value()));
         }
@@ -845,7 +842,7 @@ impl BiExecutorThread<'_> {
             waiting_cnt.fetch_add(WAITING_BIAS, Ordering::Relaxed);
             *biased = true;
         }
-        match handle_bi_dependency(&self.engine.bicache, child_idx, parent.entry_idx, parent.size_log2) {
+        match handle_bi_dependency(child_entry, parent) {
             BiDependencyResult::Ready => {
                 Some(ChildResult::Ready(child_entry.payload().get_value()))
             }
@@ -982,7 +979,7 @@ impl BiExecutorThread<'_> {
     /// that drives the counter to zero re-queues the parent `BiTask`.
     fn notify_bi_dependents(&self, dependents: SmallVec<[BiTask; 2]>) {
         for dep in dependents {
-            let entry = self.bicache_ref.get(dep.entry_idx);
+            let entry = self.engine.bicache.get(dep.entry_idx, dep.size_log2);
             // SAFETY: an outstanding notification keeps the payload alive until
             // this decrement. Do not access it afterwards; another owner may free it.
             let data = unsafe { entry.payload().get_ptr::<BiProcessingData>() };
@@ -1018,7 +1015,7 @@ impl BiExecutorThread<'_> {
                     entry_idx,
                     size_log2,
                 } => {
-                    let entry = self.bicache_ref.get(entry_idx);
+                    let entry = self.engine.bicache.get(entry_idx, size_log2);
                     // SAFETY: this notification keeps the payload alive until decrement.
                     let data = unsafe { entry.payload().get_ptr::<BiProcessingData>() };
                     let prev = unsafe { &(*data).waiting_cnt }.fetch_sub(1, Ordering::AcqRel);
@@ -1045,12 +1042,7 @@ impl BiExecutorThread<'_> {
 /// 2. Allocate and install [`BiProcessingData`].
 /// 3. `fetch_xor` flips `PROCESSING → PENDING` with Release semantics so
 ///    subsequent pushers observe the freshly-installed payload.
-fn start_processing_entry(
-    bicache: &BinodeCache,
-    entry_idx: Idx,
-    dependents: SmallVec<[BiTask; 2]>,
-) -> bool {
-    let entry = bicache.get(entry_idx);
+fn start_processing_entry(entry: &CacheEntry, dependents: SmallVec<[BiTask; 2]>) -> bool {
     let status = entry.status();
     if status
         .compare_exchange(
@@ -1089,16 +1081,7 @@ enum BiDependencyResult {
 /// with both `PENDING` and `ACTIVE`. The pusher only waits during the brief
 /// init / finish barriers (encoded as `PROCESSING`) or behind another
 /// concurrent pusher.
-///
-/// `parent_entry_idx` and `parent_size_log2` identify the parent task that
-/// depends on this child.
-fn handle_bi_dependency(
-    bicache: &BinodeCache,
-    child_idx: Idx,
-    parent_entry_idx: Idx,
-    parent_size_log2: u32,
-) -> BiDependencyResult {
-    let child_entry = bicache.get(child_idx);
+fn handle_bi_dependency(child_entry: &CacheEntry, parent: BiTask) -> BiDependencyResult {
     let status = child_entry.status();
 
     let mut spinner = Spinner::new();
@@ -1109,14 +1092,7 @@ fn handle_bi_dependency(
             return BiDependencyResult::Ready;
         }
         if cur == status::NOT_STARTED {
-            if start_processing_entry(
-                bicache,
-                child_idx,
-                smallvec![BiTask {
-                    entry_idx: parent_entry_idx,
-                    size_log2: parent_size_log2,
-                }],
-            ) {
+            if start_processing_entry(child_entry, smallvec![parent]) {
                 record_metric(spinner.count(), MetricKind::HandleBiDep);
                 return BiDependencyResult::StartedByThisThread;
             }
@@ -1138,10 +1114,7 @@ fn handle_bi_dependency(
         {
             // SAFETY: DEPS_LOCK keeps the payload alive and exclusively protects its list.
             unsafe {
-                (&*child_entry.payload().get_ptr::<BiProcessingData>()).push_dependent(BiTask {
-                    entry_idx: parent_entry_idx,
-                    size_log2: parent_size_log2,
-                });
+                (&*child_entry.payload().get_ptr::<BiProcessingData>()).push_dependent(parent);
             }
             status.fetch_and(!status::DEPS_LOCK, Ordering::Release);
             record_metric(spinner.count(), MetricKind::HandleBiDep);

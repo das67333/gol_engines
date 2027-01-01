@@ -72,7 +72,7 @@ pub(crate) const RECYCLE_BATCH_SIZE: usize = CHUNK_SIZE as usize / 64;
 /// pseudochild. Other task stages allocate a bounded set of overlapping nodes,
 /// dependencies and results, including up to 13 inline base cases with one
 /// leaf allocation each; the reserve also covers the current pseudochild.
-const MAX_ALLOCS_PER_TASK: usize = 64;
+pub(super) const MAX_ALLOCS_PER_TASK: usize = 64;
 
 pub(super) fn chunk_id(idx: Idx) -> u32 {
     idx >> CHUNK_LOG2
