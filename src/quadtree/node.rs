@@ -5,14 +5,14 @@
 //! ## Node Structure
 //!
 //! Each [`QuadTreeNode`] represents either:
-//! - **Internal nodes** store four children (`nw`, `ne`, `sw`, `se`) forming a 2×2 block.
-//! - **Leaf nodes** encode an 8×8 grid in `nw` and `ne`. Both `sw` and `se` are zero.
-//!   [`QuadTreeNode::is_leaf`] checks `sw`.
+//! - **Internal node**: 4 children (nw, ne, sw, se) forming a 2×2 block.
+//! - **Leaf node**: 8×8 grid of cells encoded in `nw` and `ne` fields;
+//!   `sw` and `se` are zero (the leaf marker — see [`QuadTreeNode::is_leaf`]).
 //!
 //! ## Processing State
 //!
 //! Nodes track their computation state via the `status` field.
-//! See the [status diagram](super::status) for the transitions.
+//! See the [`status`](super::status) module for the complete state machine diagram.
 //!
 //! ## Cache Field
 //!

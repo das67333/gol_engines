@@ -180,10 +180,13 @@ impl<Meta: Default + Sync> ExecutorThread<'_, Meta> {
 
     /// Notify dependent nodes that this dependency has completed.
     ///
-    /// The last notifier re-queues the parent when `waiting_cnt` reaches zero.
-    /// If all notifications arrive during the scan, the owner re-queues the parent
-    /// when it removes the bias. Each outstanding notification keeps the parent's
-    /// processing data alive until the atomic decrement.
+    /// For each dependent we atomically decrement its `waiting_cnt`. The
+    /// thread that drives the counter to zero (this notifier or the owner's
+    /// own `fetch_sub(WAITING_BIAS - registered)` at the end of its scan) is responsible
+    /// for re-queuing the parent. Notifiers do not take any lock on the
+    /// dependent node: `waiting_cnt` is atomic, and `HashProcessingData` stays
+    /// alive until `FINISHED` (which only the owner can publish, after the
+    /// counter has dropped to zero).
     fn notify_dependents(&self, task: &Task, dependents: &SmallVec<[Idx; 2]>) {
         for &dependent in dependents {
             let n = self.mem.get(dependent);

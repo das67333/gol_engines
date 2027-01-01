@@ -27,7 +27,10 @@
 //! dispatches by variant, pushing to `bi_queue` or `hash_queue`
 //! appropriately.
 //!
-//! Both engines share the [task state machine and dependency handling](super::common).
+//! Dependents-list and `waiting_cnt` synchronization mirror the `HashLife`
+//! executor — see [`super::common`] module docs for the full state
+//! machine. The bit-flag state machine on `n.status` is shared across both
+//! engines.
 
 mod recovery;
 
@@ -130,8 +133,9 @@ struct BiWork {
     /// Bitmask: bit `i` set if child pair `i` (among first 4) is not yet computed.
     /// Used in Phase Recursive only.
     mask4_waiting: u32,
-    /// The solitonic phase stores one HashLife result per universe.
-    /// The base phase uses `hash_results[0]` for the merged node in `arr0[0]`.
+    /// Hash-result scratch for Phases Solitonic / Base.
+    ///   Phase Solitonic: `hash_results[0]` = i1 (for idx.0), `hash_results[1]` = i2 (for idx.1).
+    ///   Phase Base: `hash_results[0]` = i3 (for the merged node stored in `arr0[0]`).
     hash_results: [Idx; 2],
     /// Bitmask of pending `HashLife` results for Phases Solitonic / Base.
     /// Solitonic uses bits 0,1; Base uses bit 0 only.
