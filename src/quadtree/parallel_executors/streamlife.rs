@@ -38,6 +38,7 @@ use super::{
     super::{
         LEAF_SIZE_LOG2, algorithm,
         hashtable::{BinodeCache, BinodeCacheRef, Idx, NodeStoreRef},
+        lanes::LaneCode,
         sharded_statistics::{ExecutionStatistics, set_current_execution_stats, record_last_victim_steal, take_current_execution_stats, Ticks, record_task_duration, record_steal, MetricKind, record_status_claim_fail, record_status_claim_success, record_metric},
         spin::Spinner,
         status,
@@ -306,7 +307,7 @@ struct BiExecutorThread<'a> {
     parker: Parker,
     engine: &'a StreamLifeEngine,
     bicache_ref: BinodeCacheRef<'a>,
-    node_ref: NodeStoreRef<'a, u64>,
+    node_ref: NodeStoreRef<'a, LaneCode>,
     root_status: &'a AtomicU8,
     thread_idx: usize,
     bi_queue: TaskQueue<BiTask>,

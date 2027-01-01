@@ -2,6 +2,7 @@ mod algorithm;
 mod blank;
 mod hashlife;
 mod hashtable;
+mod lanes;
 mod node;
 mod parallel_executors;
 mod sharded_statistics;

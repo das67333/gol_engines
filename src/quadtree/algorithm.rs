@@ -2,6 +2,7 @@ use super::{
     LEAF_SIZE_LOG2,
     blank::BlankNodes,
     hashtable::{Idx, NodeAccess, NodeStore},
+    lanes::LaneCode,
     sharded_statistics::{MetricKind, record_metric},
     spin::Spinner,
     status,
@@ -302,7 +303,7 @@ fn determine_direction<Meta: Default + Sync>(
 /// Completed descriptors are immutable. An interrupted classifier releases its
 /// claim so a later update can retry; no partial descriptor is published.
 pub(super) fn node2lanes(
-    mem: &impl NodeAccess<u64>,
+    mem: &impl NodeAccess<LaneCode>,
     blank_nodes: &BlankNodes,
     idx: Idx,
     size_log2: u32,
@@ -314,7 +315,7 @@ pub(super) fn node2lanes(
     let n = mem.get(idx);
     let mut current = n.status_extra.load(Ordering::Acquire);
     if current == status::FINISHED {
-        return Some(unsafe { *n.extra.get() });
+        return Some(mem.lanes().decode(idx, n.extra.load(Ordering::Relaxed)));
     }
     let mut spinner = Spinner::new();
     loop {
@@ -337,12 +338,12 @@ pub(super) fn node2lanes(
         current = n.status_extra.load(Ordering::Acquire);
         if current == status::FINISHED {
             record_metric(spinner.count(), MetricKind::Node2Lanes);
-            return Some(unsafe { *n.extra.get() });
+            return Some(mem.lanes().decode(idx, n.extra.load(Ordering::Relaxed)));
         }
     }
     let result = compute_lanes(mem, blank_nodes, n.parts(), size_log2);
     if let Some(extra) = result {
-        unsafe { *n.extra.get() = extra };
+        n.extra.store(mem.lanes().encode(idx, extra), Ordering::Relaxed);
         n.status_extra.store(status::FINISHED, Ordering::Release);
     } else {
         n.status_extra.store(status::NOT_STARTED, Ordering::Release);
@@ -351,7 +352,7 @@ pub(super) fn node2lanes(
 }
 
 fn compute_lanes(
-    mem: &impl NodeAccess<u64>,
+    mem: &impl NodeAccess<LaneCode>,
     blank_nodes: &BlankNodes,
     parts: [Idx; 4],
     size_log2: u32,
@@ -458,7 +459,7 @@ fn compute_lanes(
 /// Check if two universes are provably non-interacting (solitonic).
 /// Thread-safe.
 pub(super) fn is_solitonic(
-    mem: &impl NodeAccess<u64>,
+    mem: &impl NodeAccess<LaneCode>,
     blank_nodes: &BlankNodes,
     idx: (Idx, Idx),
     size_log2: u32,
@@ -480,7 +481,7 @@ pub(super) fn is_solitonic(
 
 /// Merge two non-overlapping universes into a single node. Thread-safe.
 pub(super) fn merge_universes(
-    mem: &impl NodeAccess<u64>,
+    mem: &impl NodeAccess<LaneCode>,
     blank_nodes: &BlankNodes,
     idx: (Idx, Idx),
     size_log2: u32,
@@ -513,7 +514,7 @@ pub(super) fn merge_universes(
 /// The executor's 32x32 base merge keeps using `merge_universes` unchanged.
 /// Returns `None` if an allocating step reaches the store's cancellation limit.
 pub(super) fn merge_final_universes(
-    mem: &NodeStore<u64>,
+    mem: &NodeStore<LaneCode>,
     blank_nodes: &BlankNodes,
     idx: (Idx, Idx),
     size_log2: u32,
@@ -549,7 +550,7 @@ struct MergeCacheEntry {
 }
 
 struct FinalMerge<'a> {
-    mem: &'a NodeStore<u64>,
+    mem: &'a NodeStore<LaneCode>,
     blank_nodes: &'a BlankNodes,
     cache: Vec<MergeCacheEntry>,
     hasher: ahash::RandomState,
