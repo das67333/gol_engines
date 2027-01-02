@@ -167,7 +167,7 @@ impl<'a> StreamLifeExecutor<'a> {
         let bicache = &self.engine.bicache;
 
         // Look up root entry
-        let root_idx = bicache.entry(self.biroot);
+        let root_idx = bicache.entry(self.biroot, self.size_log2);
         let root_status = bicache.get(root_idx).status();
 
         if is_finished(root_status) {
@@ -839,7 +839,7 @@ impl BiExecutorThread<'_> {
                 Some(ChildResult::Pending)
             };
         }
-        let child_idx = self.bicache_ref.entry(key);
+        let child_idx = self.bicache_ref.entry(key, size_log2);
         let child_entry = self.bicache_ref.get(child_idx);
         if is_finished(child_entry.status()) {
             return Some(ChildResult::Ready(child_entry.payload().get_value()));

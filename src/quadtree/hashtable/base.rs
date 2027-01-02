@@ -118,8 +118,9 @@ union PtrOrValue<V: Copy> {
 ///   is mutated by the owner (during `ACTIVE`, on fields that pushers
 ///   never touch) and by pushers (only the `dependents` list, under
 ///   `DEPS_LOCK`).
-/// - The final value is written by the owner during the `PROCESSING`
-///   finish barrier and is then immutable.
+/// - The owner writes the final value during the `PROCESSING` finish barrier.
+///   It stays immutable until GC. For an unrooted node, the worker that claims
+///   `STRUCTURE_MARK` can reuse the value until sweep, after all workers join.
 pub struct CacheField<V: Copy>(UnsafeCell<PtrOrValue<V>>);
 
 // SAFETY: Protected by the status state machine.
@@ -630,13 +631,37 @@ impl<E: HashtableSlot> ConcurrentHashTable<E> {
     /// SAFETY: single-threaded use only — does not synchronize with
     /// concurrent `claim_chunk` / `allocate`. Intended for cancellation /
     /// GC paths after `thread::scope` has joined.
-    pub(super) fn for_each_idx(&self, mut f: impl FnMut(Idx)) {
-        let next_id = self.next_chunk_id.load(Ordering::Relaxed);
-        for cid in 1..next_id {
-            for off in 0..CHUNK_SIZE {
-                f(encode_idx(cid, off));
+    pub(super) fn for_each_idx(&self, f: impl FnMut(Idx)) {
+        self.indices(0, 1).for_each(f);
+    }
+
+    fn indices(&self, worker: usize, workers: usize) -> impl Iterator<Item = Idx> {
+        let end = self.next_chunk_id.load(Ordering::Relaxed);
+        let start = 1 + u32::try_from(worker).unwrap();
+        (start..end).step_by(workers).flat_map(|chunk| (0..CHUNK_SIZE).map(move |off| encode_idx(chunk, off)))
+    }
+
+    /// Parallel version of `for_each_idx` for GC. Each worker owns a disjoint set of chunks.
+    pub(super) fn fold_slots<T: Send>(
+        &self,
+        init: impl Fn(usize) -> T + Sync,
+        visit: impl Fn(Idx, &E, &mut T) + Sync,
+    ) -> Vec<T> {
+        let workers = self.thread_states.len();
+        std::thread::scope(|scope| {
+            let mut jobs = Vec::with_capacity(workers);
+            for worker in 0..workers {
+                let mut partial = init(worker);
+                let visit = &visit;
+                jobs.push(scope.spawn(move || {
+                    for idx in self.indices(worker, workers) {
+                        visit(idx, self.get(idx), &mut partial);
+                    }
+                    partial
+                }));
             }
-        }
+            jobs.into_iter().map(|job| job.join().unwrap()).collect()
+        })
     }
 }
 

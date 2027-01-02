@@ -41,7 +41,7 @@ impl<Meta: Default + Sync> HashLifeEngine<Meta> {
             work.roots.push(rollback_root);
             let before = self.mem.len();
             self.mem.mark(&work.roots, true);
-            self.mem.sweep(true);
+            self.mem.sweep(true, None);
             self.blank_nodes.clear();
             println!("HashLife resume GC: {before} -> {}", self.mem.len());
             if self.mem.should_stop() || !work.can_resume() {

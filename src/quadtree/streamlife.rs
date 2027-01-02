@@ -41,7 +41,7 @@ impl StreamLifeEngine {
             let mut work = executor.paused_work();
             work.roots.extend_from_slice(rollback_roots);
             let before = (self.base.mem.len(), self.bicache.len());
-            self.collect_preserving_work(&work.roots);
+            self.collect_preserving_work(&work.roots, true);
             self.base.blank_nodes.get_mut(self.base.size_log2, &self.base.mem);
             println!("StreamLife resume GC: {:?} -> {:?}", before, (self.base.mem.len(), self.bicache.len()));
             if self.should_stop() || !work.can_resume() {
@@ -52,11 +52,13 @@ impl StreamLifeEngine {
     }
 
     /// Workers have joined and every pending input, scratch node, and result is rooted.
-    fn collect_preserving_work(&mut self, roots: &[(Idx, u32)]) {
-        self.bicache.share_budget(&mut self.base.mem, self.entry_budget);
-        self.base.mem.mark(roots, true);
-        self.bicache.retain_marked(&self.base.mem);
-        self.base.mem.sweep(true);
+    fn collect_preserving_work(&mut self, roots: &[(Idx, u32)], resume: bool) {
+        let mem = &mut self.base.mem;
+        self.bicache.share_budget(mem, self.entry_budget);
+        let required = mem.mark(roots, true);
+        let cutoff = if resume { self.bicache.mark_transitions(mem, required) } else { None };
+        self.bicache.retain_marked(mem, cutoff);
+        mem.sweep(true, cutoff);
         self.base.blank_nodes.clear();
     }
 
@@ -221,7 +223,7 @@ impl GoLEngine for StreamLifeEngine {
         if let Some((a, b)) = biroot {
             roots.extend([(a, size_log2), (b, size_log2)]);
         }
-        self.collect_preserving_work(&roots);
+        self.collect_preserving_work(&roots, false);
         if self.base.mem.cancellation.is_cancelled() { return Err(crate::UpdateCancelled.into()); }
         Err(anyhow!("StreamLife: overfilled NodeStore or BinodeCache, try smaller step"))
     }
