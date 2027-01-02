@@ -48,12 +48,6 @@ use std::sync::atomic::{AtomicU8, AtomicU32};
 /// - `sw` and `se` are both zero — this distinguishes leaves from internal
 ///   nodes, which always have non-null children (Idx 0 = null).
 ///
-/// ## Field order
-///
-/// Carefully arranged to keep `QuadTreeNode<()>` (`HashLife`) at exactly 32 B
-/// and `QuadTreeNode<LaneMask>` (`StreamLife`) at 32 B; see the static asserts at
-/// the end of this module.
-///
 /// ## Thread Safety
 ///
 /// DO NOT CREATE A MUTABLE REFERENCE AFTER PUBLICATION!
@@ -157,7 +151,6 @@ impl<Meta> QuadTreeNode<Meta> {
     }
 }
 
-// Compile-time size guarantees (see field-order rationale in struct doc).
 const _: () = {
     assert!(
         std::mem::size_of::<QuadTreeNode<()>>() == 32,
