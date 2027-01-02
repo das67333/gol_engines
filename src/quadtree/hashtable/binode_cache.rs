@@ -1,5 +1,5 @@
-use super::base::{CacheField, ConcurrentHashTable, HashtableSlot, Idx, MAX_ALLOCS_PER_TASK, NULL_IDX};
-use super::node_store::NodeStore;
+use super::base::{CacheField, ConcurrentHashTable, HashtableSlot, Idx, NULL_IDX};
+use super::node_store::{ShardedRef, NodeStore};
 use super::super::{parallel_executors::GcSweepExecutor, status};
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
@@ -48,27 +48,15 @@ impl CacheEntry {
 }
 
 /// Caches results of `StreamLife`'s `update_binode` operation.
-///
-/// Even and odd levels have separate 32-bit index spaces. A task already
-/// carries its level, so the extra index bit costs no space in the queue.
 pub struct BinodeCache {
-    tables: [ConcurrentHashTable<CacheEntry>; 2],
-    capacity: usize,
-    length_limit: usize,
+    inner: ConcurrentHashTable<CacheEntry>,
 }
 
 impl BinodeCache {
     pub fn new(cap_log2: u32, entry_capacity: usize, threads_cnt: usize) -> Self {
-        let tables = std::array::from_fn(|_| {
-            ConcurrentHashTable::new(cap_log2.saturating_sub(1), entry_capacity, threads_cnt)
-        });
-        let capacity = entry_capacity.min(tables[0].capacity().saturating_mul(2));
-        let length_limit = capacity.saturating_sub(threads_cnt * MAX_ALLOCS_PER_TASK);
-        Self { tables, capacity, length_limit }
-    }
-
-    fn table(&self, size_log2: u32) -> &ConcurrentHashTable<CacheEntry> {
-        &self.tables[(size_log2 & 1) as usize]
+        Self {
+            inner: ConcurrentHashTable::new(cap_log2, entry_capacity, threads_cnt),
+        }
     }
 
     fn hash(&self, key: (Idx, Idx)) -> usize {
@@ -78,77 +66,107 @@ impl BinodeCache {
         (h ^ (h >> 31)) as usize
     }
 
-    pub fn find(&self, key: (Idx, Idx), size_log2: u32) -> Option<Idx> {
-        self.table(size_log2).find(self.hash(key), |slot| slot.key == key)
+    pub fn find(&self, key: (Idx, Idx)) -> Option<Idx> {
+        self.inner.find(self.hash(key), |slot| slot.key == key)
     }
 
-    pub fn entry(&self, key: (Idx, Idx), size_log2: u32, shard_idx: usize) -> Idx {
-        let table = self.table(size_log2);
-        let (idx, inserted) = table.find_or_create(
+    /// Find or create a cache entry for the given binode key.
+    /// Returns `(index, was_inserted)`.
+    fn entry_inner(&self, shard_idx: usize, key: (Idx, Idx)) -> (Idx, bool) {
+        self.inner.find_or_create(
             self.hash(key),
             shard_idx,
             |slot| slot.key == key,
-            |slot| unsafe { (*slot).key = key },
-        );
+            |slot| unsafe {
+                (*slot).key = key;
+            },
+        )
+    }
+
+    /// Find or create a cache entry. Uses the global (non-sharded) length counter.
+    pub fn entry(&self, key: (Idx, Idx)) -> Idx {
+        let (idx, inserted) = self.entry_inner(0, key);
         if inserted {
-            table.shard(shard_idx).increment();
+            self.inner.increment_length();
         }
         idx
     }
 
-    pub fn get(&self, idx: Idx, size_log2: u32) -> &CacheEntry {
-        self.table(size_log2).get(idx)
+    pub fn get(&self, idx: Idx) -> &CacheEntry {
+        self.inner.get(idx)
+    }
+
+    pub fn create_ref(&self, shard_idx: usize) -> BinodeCacheRef<'_> {
+        ShardedRef {
+            base: self,
+            shard_idx,
+            length_shard: self.inner.shard(shard_idx),
+        }
     }
 
     /// Keep rooted pending work and finished pairs whose keys and results survive node GC.
     /// Workers have joined; run after marking and before recycling node indices.
     pub fn retain_marked<Meta: Default + Sync>(&mut self, nodes: &NodeStore<Meta>) {
-        for table in &mut self.tables {
-            GcSweepExecutor::new(table).run(|entry| {
-                let state = entry.status().load(Ordering::Relaxed);
-                if state & status::PENDING != 0 {
-                    assert_ne!(state & status::GC_MARK, 0, "pending pair was not rooted");
-                    entry.status().store(status::PENDING, Ordering::Relaxed);
-                    return false;
-                }
-                if state != status::FINISHED {
-                    return true;
-                }
-                let (a, b) = entry.key();
-                let (x, y) = entry.payload().get_value();
-                ![a, b, x, y].into_iter().all(|idx| nodes.get(idx).status.load(Ordering::Relaxed) & status::GC_MARK != 0)
-            });
-        }
+        GcSweepExecutor::new(&mut self.inner).run(|entry| {
+            let state = entry.status().load(Ordering::Relaxed);
+            if state & status::PENDING != 0 {
+                assert_ne!(state & status::GC_MARK, 0, "pending pair was not rooted");
+                entry.status().store(status::PENDING, Ordering::Relaxed);
+                return false;
+            }
+            if state != status::FINISHED {
+                return true;
+            }
+            let (a, b) = entry.key();
+            let (x, y) = entry.payload().get_value();
+            ![a, b, x, y].into_iter().all(|idx| nodes.get(idx).status.load(Ordering::Relaxed) & status::GC_MARK != 0)
+        });
     }
 
     pub fn clear(&mut self) {
-        for table in &mut self.tables {
-            table.clear();
-        }
+        self.inner.clear();
     }
 
     pub fn bytes_total(&self) -> usize {
-        self.tables.iter().map(ConcurrentHashTable::bytes_total).sum()
+        self.inner.bytes_total()
     }
 
     pub fn len(&self) -> usize {
-        self.tables.iter().map(ConcurrentHashTable::len).sum()
+        self.inner.len()
     }
 
     pub fn capacity(&self) -> usize {
-        self.capacity
+        self.inner.capacity()
     }
 
-    /// Single-threaded use after all workers have joined.
-    pub fn for_each_entry(&self, mut f: impl FnMut(&CacheEntry)) {
-        for table in &self.tables {
-            table.for_each_idx(|idx| f(table.get(idx)));
-        }
+    /// See [`ConcurrentHashTable::for_each_idx`]. Single-threaded use only.
+    pub fn for_each_idx(&self, f: impl FnMut(Idx)) {
+        self.inner.for_each_idx(f);
     }
 
     pub fn exceeds_load_factor(&self) -> bool {
-        let [even, odd] = self.tables.each_ref().map(|table| table.length.len_upper_bound());
-        let per_table = self.tables[0].length_limit;
-        even > per_table || odd > per_table || even + odd > self.length_limit
+        self.inner.exceeds_load_factor()
+    }
+}
+
+/// Type alias for per-thread `BinodeCache` references.
+pub type BinodeCacheRef<'a> = ShardedRef<'a, BinodeCache>;
+
+impl BinodeCacheRef<'_> {
+    /// Find or create a cache entry. Uses the per-thread sharded length counter.
+    pub fn entry(&self, key: (Idx, Idx)) -> Idx {
+        let (idx, inserted) = self.base.entry_inner(self.shard_idx, key);
+        if inserted {
+            self.length_shard.increment();
+        }
+        idx
+    }
+
+    pub fn get(&self, idx: Idx) -> &CacheEntry {
+        self.base.get(idx)
+    }
+
+    pub fn exceeds_load_factor(&self) -> bool {
+        self.base.exceeds_load_factor()
     }
 }

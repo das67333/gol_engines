@@ -27,7 +27,7 @@
 //! free-list link when the node is on a thread-local free list.
 
 use super::hashtable::{CacheField, HashtableSlot, Idx};
-use super::lanes::LaneCode;
+use super::lanes::LaneMask;
 use std::sync::atomic::{AtomicU8, AtomicU32};
 
 /// A node in the Hashlife quadtree.
@@ -51,7 +51,7 @@ use std::sync::atomic::{AtomicU8, AtomicU32};
 /// ## Field order
 ///
 /// Carefully arranged to keep `QuadTreeNode<()>` (`HashLife`) at exactly 32 B
-/// and `QuadTreeNode<LaneCode>` (`StreamLife`) at 32 B; see the static asserts at
+/// and `QuadTreeNode<LaneMask>` (`StreamLife`) at 32 B; see the static asserts at
 /// the end of this module.
 ///
 /// ## Thread Safety
@@ -64,7 +64,7 @@ use std::sync::atomic::{AtomicU8, AtomicU32};
 ///   freed.
 /// - `status`: atomic bit-set encoding the async state machine
 ///   (see `super::status`).
-/// - `extra`/`status_extra`: `StreamLife` lane descriptor + status; unused
+/// - `directions`/`lanes`: `StreamLife` lane descriptor and classification state; unused
 ///   for `HashLife` (`Meta = ()`).
 #[derive(Default)]
 pub(super) struct QuadTreeNode<Meta> {
@@ -82,15 +82,10 @@ pub(super) struct QuadTreeNode<Meta> {
     pub(super) next: AtomicU32,
     /// Processing status (see `hashlife_executor` for state machine).
     pub(super) status: AtomicU8,
-    /// Lane-descriptor status (`StreamLife` only).
-    pub(super) status_extra: AtomicU8,
-    /// Lane descriptor metadata (`StreamLife` only; zero-sized for `HashLife`).
-    ///
-    /// The decoded `LaneCode` has the following encoding:
-    /// - bits 0–7: `adml` — admissible-lane mask (which lane types are active).
-    ///   Zero means the node is non-solitonic (no lanes).
-    /// - bits 32–63: `lanes` — set of active lane numbers (mod 32), one bit per lane.
-    pub(super) extra: Meta,
+    /// StreamLife publishes these direction flags with a release store to the lane mask.
+    pub(super) directions: AtomicU8,
+    /// Occupied lanes modulo 16 (zero-sized for HashLife).
+    pub(super) lanes: Meta,
 }
 
 // SAFETY: Sync because atomics handle synchronization and `cache` is
@@ -169,7 +164,7 @@ const _: () = {
         "QuadTreeNode<()> must be exactly 32 B"
     );
     assert!(
-        std::mem::size_of::<QuadTreeNode<LaneCode>>() == 32,
-        "QuadTreeNode<LaneCode> must be exactly 32 B"
+        std::mem::size_of::<QuadTreeNode<LaneMask>>() == 32,
+        "QuadTreeNode<LaneMask> must be exactly 32 B"
     );
 };

@@ -38,12 +38,6 @@ const LEAF_SIZE_LOG2: u32 = LEAF_SIZE.ilog2();
 /// `PROCESSING` doubles as the brief barrier phase at both ends of an async
 /// node's life: pushers always treat it as "wait until something else", so the
 /// owner can install or drain `ProcessingData` without concurrent access.
-///
-/// `PROCESSING` and `FINISHED` are also the only states reachable on the legacy
-/// synchronous code paths in [`algorithm`] (and on `status_extra` for lane
-/// descriptors). Those paths never see `PENDING`, `ACTIVE`, or `DEPS_LOCK`, so
-/// the bit-flag encoding is fully compatible: they simply write/compare the
-/// same constants.
 mod status {
     pub const NOT_STARTED: u8 = 0;
     /// Brief, exclusive barrier. Used for both async init (between claim and

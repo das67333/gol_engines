@@ -1,6 +1,5 @@
 use super::{
     super::{
-        lanes::LaneCache,
         node::QuadTreeNode,
         parallel_executors::{GcMarkExecutor, GcMarkOptions, GcSweepExecutor},
         sharded_statistics::LengthShard,
@@ -12,7 +11,6 @@ use std::sync::atomic::Ordering;
 
 /// Shared interface for accessing nodes.
 pub trait NodeAccess<Meta: Default + Sync> {
-    fn lanes(&self) -> &LaneCache;
     fn should_stop(&self) -> bool;
     fn get(&self, idx: Idx) -> &QuadTreeNode<Meta>;
     fn prefetch_node(&self, nw: Idx, ne: Idx, sw: Idx, se: Idx);
@@ -35,14 +33,12 @@ pub type NodeStoreRef<'a, Meta> = ShardedRef<'a, NodeStore<Meta>>;
 /// Stores the nodes of the quadtree.
 pub struct NodeStore<Meta> {
     inner: ConcurrentHashTable<QuadTreeNode<Meta>>,
-    lanes: LaneCache,
     pub(in crate::quadtree) cancellation: crate::CancellationToken,
 }
 
 unsafe impl<Meta: Sync> Sync for NodeStore<Meta> {}
 
 impl<Meta: Default + Sync> NodeAccess<Meta> for NodeStore<Meta> {
-    fn lanes(&self) -> &LaneCache { &self.lanes }
     fn should_stop(&self) -> bool {
         self.should_stop()
     }
@@ -67,7 +63,6 @@ impl<Meta: Default + Sync> NodeStore<Meta> {
     pub fn new(cap_log2: u32, entry_capacity: usize, threads_cnt: usize) -> Self {
         Self {
             inner: ConcurrentHashTable::new(cap_log2, entry_capacity, threads_cnt),
-            lanes: LaneCache::default(),
             cancellation: crate::CancellationToken::default(),
         }
     }
@@ -195,11 +190,10 @@ impl<Meta: Default + Sync> NodeStore<Meta> {
 
     pub fn clear(&mut self) {
         self.inner.clear();
-        self.lanes = LaneCache::default();
     }
 
     pub fn bytes_total(&self) -> usize {
-        self.inner.bytes_total() + self.lanes.bytes_total()
+        self.inner.bytes_total()
     }
 
     pub fn len(&self) -> usize {
@@ -240,11 +234,8 @@ impl<Meta: Default + Sync> NodeStore<Meta> {
     }
 
     pub fn sweep(&mut self, retain_results: bool) {
-        self.lanes.retain(|idx| self.inner.get(idx).status.load(Ordering::Relaxed) & status::GC_MARK != 0);
         // Sweep removes unmarked entries and clears transient status bits.
-        // We intentionally leave
-        // `status_extra` and `extra` (StreamLife lane data) untouched —
-        // they depend only on cell structure, which is immutable for a given Idx.
+        // StreamLife directions and masks depend only on the immutable cell structure and survive GC.
         GcSweepExecutor::new(&mut self.inner).run(|entry| {
             let old = entry.status.load(Ordering::Relaxed);
             if old & status::GC_MARK == 0 {
@@ -299,7 +290,6 @@ impl<Meta: Default + Sync> NodeStoreRef<'_, Meta> {
 }
 
 impl<Meta: Default + Sync> NodeAccess<Meta> for NodeStoreRef<'_, Meta> {
-    fn lanes(&self) -> &LaneCache { &self.base.lanes }
     fn should_stop(&self) -> bool {
         self.base.should_stop()
     }

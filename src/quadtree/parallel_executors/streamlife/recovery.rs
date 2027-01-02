@@ -11,8 +11,8 @@ impl StreamLifeExecutor<'_> {
         };
         let mem = &self.engine.base.mem;
         let bicache = &self.engine.bicache;
-        let root_idx = bicache.entry(self.biroot, self.size_log2, 0);
-        let root = bicache.get(root_idx, self.size_log2);
+        let root_idx = bicache.entry(self.biroot);
+        let root = bicache.get(root_idx);
         if is_finished(root.status()) {
             let (a, b) = root.payload().get_value();
             paused.roots.extend([(a, self.size_log2 - 1), (b, self.size_log2 - 1)]);
@@ -34,7 +34,7 @@ impl StreamLifeExecutor<'_> {
                     if normalize_waiting(&data.waiting_cnt) == 0 { paused.tasks.push(ReadyTask::Hash(task)); }
                 },
                 ReadyTask::Bi(task) => {
-                    let entry = bicache.get(task.entry_idx, task.size_log2);
+                    let entry = bicache.get(task.entry_idx);
                     // GC_MARK also makes repeated visits skip this pending pair.
                     if entry.status().load(Ordering::Relaxed) != status::PENDING { continue; }
                     entry.status().fetch_or(status::GC_MARK, Ordering::Relaxed);
@@ -48,8 +48,8 @@ impl StreamLifeExecutor<'_> {
                         let mask = if work.mask4_waiting != 0 { work.mask4_waiting } else { work.mask9_waiting };
                         for i in 0..9 {
                             if mask & (1 << i) != 0 {
-                                if let Some(entry_idx) = bicache.find((work.arr0[i], work.arr1[i]), task.size_log2 - 1) {
-                                    let child = bicache.get(entry_idx, task.size_log2 - 1);
+                                if let Some(entry_idx) = bicache.find((work.arr0[i], work.arr1[i])) {
+                                    let child = bicache.get(entry_idx);
                                     if is_finished(child.status()) {
                                         // Its notification can precede the parent's next scan.
                                         // Keep the result even while the parent's mask still holds its input.
