@@ -27,10 +27,8 @@
 //! free-list link when the node is on a thread-local free list.
 
 use super::hashtable::{CacheField, HashtableSlot, Idx};
-use std::{
-    cell::UnsafeCell,
-    sync::atomic::{AtomicU8, AtomicU32},
-};
+use super::lanes::LaneMask;
+use std::sync::atomic::{AtomicU8, AtomicU32};
 
 /// A node in the Hashlife quadtree.
 ///
@@ -50,23 +48,17 @@ use std::{
 /// - `sw` and `se` are both zero — this distinguishes leaves from internal
 ///   nodes, which always have non-null children (Idx 0 = null).
 ///
-/// ## Field order
-///
-/// Carefully arranged to keep `QuadTreeNode<()>` (`HashLife`) at exactly 32 B
-/// and `QuadTreeNode<u64>` (`StreamLife`) at 40 B; see the static asserts at
-/// the end of this module.
-///
 /// ## Thread Safety
 ///
 /// DO NOT CREATE A MUTABLE REFERENCE AFTER PUBLICATION!
 /// - `nw`, `ne`, `sw`, `se`: written by the inserting thread before the
 ///   publishing CAS on the bucket head; immutable thereafter.
-/// - `cache`: protected by the `status` state machine, wraps [`UnsafeCell`].
+/// - `cache`: protected by the `status` state machine, wraps [`std::cell::UnsafeCell`].
 /// - `next`: atomic; chain pointer when in hashtable, free-list link when
 ///   freed.
 /// - `status`: atomic bit-set encoding the async state machine
 ///   (see `super::status`).
-/// - `extra`/`status_extra`: `StreamLife` lane descriptor + status; unused
+/// - `directions`/`lanes`: `StreamLife` lane descriptor and classification state; unused
 ///   for `HashLife` (`Meta = ()`).
 #[derive(Default)]
 pub(super) struct QuadTreeNode<Meta> {
@@ -82,24 +74,19 @@ pub(super) struct QuadTreeNode<Meta> {
     pub(super) cache: CacheField<Idx>,
     /// Chain pointer for the hashtable bucket; doubles as free-list link.
     pub(super) next: AtomicU32,
-    /// Processing status (see `hashlife_executor` for state machine).
+    /// Processing status (see [`super::status`]).
     pub(super) status: AtomicU8,
-    /// Lane-descriptor status (`StreamLife` only).
-    pub(super) status_extra: AtomicU8,
-    /// Lane descriptor metadata (`StreamLife` only; zero-sized for `HashLife`).
-    ///
-    /// When `Meta = u64` the encoding is:
-    /// - bits 0–7: `adml` — admissible-lane mask (which lane types are active).
-    ///   Zero means the node is non-solitonic (no lanes).
-    /// - bits 32–63: `lanes` — set of active lane numbers (mod 32), one bit per lane.
-    pub(super) extra: UnsafeCell<Meta>,
+    /// StreamLife publishes these direction flags with a release store to the lane mask.
+    pub(super) directions: AtomicU8,
+    /// Occupied lanes modulo 16 (zero-sized for HashLife).
+    pub(super) lanes: Meta,
 }
 
 // SAFETY: Sync because atomics handle synchronization and `cache` is
 // protected by the status state machine; `next` is atomic for chain walks;
 // body fields are only mutated before publication via a Release-CAS on
 // the bucket head.
-unsafe impl<Meta> Sync for QuadTreeNode<Meta> {}
+unsafe impl<Meta: Sync> Sync for QuadTreeNode<Meta> {}
 
 impl<Meta: Default + Sync> HashtableSlot for QuadTreeNode<Meta> {
     fn next(&self) -> &AtomicU32 {
@@ -164,14 +151,13 @@ impl<Meta> QuadTreeNode<Meta> {
     }
 }
 
-// Compile-time size guarantees (see field-order rationale in struct doc).
 const _: () = {
     assert!(
         std::mem::size_of::<QuadTreeNode<()>>() == 32,
         "QuadTreeNode<()> must be exactly 32 B"
     );
     assert!(
-        std::mem::size_of::<QuadTreeNode<u64>>() == 40,
-        "QuadTreeNode<u64> must be exactly 40 B"
+        std::mem::size_of::<QuadTreeNode<LaneMask>>() == 32,
+        "QuadTreeNode<LaneMask> must be exactly 32 B"
     );
 };

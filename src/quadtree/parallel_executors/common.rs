@@ -8,12 +8,12 @@
 //! contend on a single critical section:
 //!
 //! ```text
-//!     NOT_STARTED ─CAS─► PROCESSING ─store─► PENDING ◄──fetch_xor── ACTIVE
-//!                        (init barrier:        ▲                      │
-//!                         pd not yet           │  CAS preserving      │
-//!                         installed)           │  DEPS_LOCK           │
-//!                                              └──────────────────────┘
-//!                                                      │
+//!     NOT_STARTED ─CAS─► PROCESSING ─fetch_xor─► PENDING ◄─fetch_xor─ ACTIVE
+//!                        (init barrier:            │                    ▲  │
+//!                         pd not yet               │ CAS preserving     │  │
+//!                         installed)               │ DEPS_LOCK          │  │
+//!                                                  └────────────────────┘  │
+//!                                                      ┌───────────────────┘
 //!                                                      │ CAS (DEPS_LOCK==0)
 //!                                                      ▼
 //!                                                  PROCESSING ─store─► FINISHED

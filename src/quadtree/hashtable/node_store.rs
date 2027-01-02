@@ -235,9 +235,7 @@ impl<Meta: Default + Sync> NodeStore<Meta> {
 
     pub fn sweep(&mut self, retain_results: bool) {
         // Sweep removes unmarked entries and clears transient status bits.
-        // We intentionally leave
-        // `status_extra` and `extra` (StreamLife lane data) untouched —
-        // they depend only on cell structure, which is immutable for a given Idx.
+        // StreamLife directions and masks depend only on the immutable cell structure and survive GC.
         GcSweepExecutor::new(&mut self.inner).run(|entry| {
             let old = entry.status.load(Ordering::Relaxed);
             if old & status::GC_MARK == 0 {

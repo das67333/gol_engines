@@ -2,9 +2,9 @@ use super::{
     LEAF_SIZE_LOG2,
     blank::BlankNodes,
     hashtable::{Idx, NodeAccess, NodeStore},
+    lanes::{LaneMask, Lanes},
     sharded_statistics::{MetricKind, record_metric},
     spin::Spinner,
-    status,
 };
 use std::sync::atomic::Ordering;
 
@@ -229,21 +229,17 @@ pub(super) fn four_children_overlapping<Meta: Default + Sync>(
 /// Compute the lane descriptor for a node at level `LEAF_SIZE_LOG2 + 1`
 /// (a 2×2 block of 8×8 leaves, i.e. a 16×16 grid).
 ///
-/// Returns a `u64` with the encoding used by [`node2lanes`]:
-/// - bits 0–7: `adml` (admissible-lane mask) — which lane types are present.
-/// - bits 32–63: `lanes` — active lane numbers mod 32.
-///
 /// The direction map `dmap` checks whether the center 8×8 result (simulated 4
 /// steps forward) matches the center pattern shifted by ±1 or ±2 cells in each
 /// of the 8 compass directions. Each matching shift sets a bit in `dmap`.
-/// `lmask` then encodes which lane types those directions belong to.
+/// A nonempty directional center occupies two orthogonal lanes or three diagonal lanes.
 fn determine_direction<Meta: Default + Sync>(
     mem: &impl NodeAccess<Meta>,
     nw: Idx,
     ne: Idx,
     sw: Idx,
     se: Idx,
-) -> u64 {
+) -> Lanes {
     let m = update_leaves(mem, nw, ne, sw, se, 4);
     let centre = u64::from_le_bytes(mem.get(m).leaf_cells());
 
@@ -294,68 +290,61 @@ fn determine_direction<Meta: Default + Sync>(
         }
     }
 
-    // Use a uint64 as an ordered pair of uint32s:
-    dmap | (lmask << 32)
+    Lanes { directions: dmap, occupied: lmask }
 }
 
 /// Compute lane descriptors, or cancel when the node store reaches its limit.
 /// Completed descriptors are immutable. An interrupted classifier releases its
 /// claim so a later update can retry; no partial descriptor is published.
 pub(super) fn node2lanes(
-    mem: &impl NodeAccess<u64>,
+    mem: &impl NodeAccess<LaneMask>,
     blank_nodes: &BlankNodes,
     idx: Idx,
     size_log2: u32,
-) -> Option<u64> {
+) -> Option<Lanes> {
     if idx == blank_nodes.get(size_log2) {
-        return Some(0xffff);
+        return Some(Lanes::EMPTY);
     }
 
     let n = mem.get(idx);
-    let mut current = n.status_extra.load(Ordering::Acquire);
-    if current == status::FINISHED {
-        return Some(unsafe { *n.extra.get() });
-    }
+    let mask = &n.lanes.0;
     let mut spinner = Spinner::new();
     loop {
+        let occupied = mask.load(Ordering::Acquire);
+        if !matches!(occupied, LaneMask::UNCLASSIFIED | LaneMask::CLASSIFYING) {
+            if spinner.count() != 0 {
+                record_metric(spinner.count(), MetricKind::Node2Lanes);
+            }
+            return Some(Lanes { directions: n.directions.load(Ordering::Relaxed), occupied });
+        }
         if mem.should_stop() {
             return None;
         }
-        if current == status::NOT_STARTED
-            && n.status_extra
-                .compare_exchange(
-                    status::NOT_STARTED,
-                    status::PROCESSING,
-                    Ordering::Acquire,
-                    Ordering::Relaxed,
-                )
-                .is_ok()
+        if occupied == LaneMask::UNCLASSIFIED
+            && mask.compare_exchange(occupied, LaneMask::CLASSIFYING, Ordering::Acquire, Ordering::Relaxed).is_ok()
         {
             break;
         }
         spinner.spin();
-        current = n.status_extra.load(Ordering::Acquire);
-        if current == status::FINISHED {
-            record_metric(spinner.count(), MetricKind::Node2Lanes);
-            return Some(unsafe { *n.extra.get() });
-        }
     }
+
     let result = compute_lanes(mem, blank_nodes, n.parts(), size_log2);
-    if let Some(extra) = result {
-        unsafe { *n.extra.get() = extra };
-        n.status_extra.store(status::FINISHED, Ordering::Release);
+    if let Some(lanes) = result {
+        debug_assert_ne!(lanes.occupied.count_ones(), 1);
+        n.directions.store(lanes.directions, Ordering::Relaxed);
+        mask.store(lanes.occupied, Ordering::Release);
     } else {
-        n.status_extra.store(status::NOT_STARTED, Ordering::Release);
+        mask.store(LaneMask::UNCLASSIFIED, Ordering::Release);
     }
     result
 }
 
 fn compute_lanes(
-    mem: &impl NodeAccess<u64>,
+    mem: &impl NodeAccess<LaneMask>,
     blank_nodes: &BlankNodes,
     parts: [Idx; 4],
     size_log2: u32,
-) -> Option<u64> {
+) -> Option<Lanes> {
     if size_log2 == LEAF_SIZE_LOG2 + 1 {
         let [nw, ne, sw, se] = parts;
         return Some(determine_direction(mem, nw, ne, sw, se));
@@ -363,30 +352,16 @@ fn compute_lanes(
 
     let [nw, ne, sw, se] = parts;
 
-    let mut childlanes = [0u64; 9];
+    let mut childlanes = [0u16; 9];
     let mut adml = 0xff;
-    /*
-     * Short-circuit evaluation using the corner children
-     * This will handle the vast majority of random tiles.
-     */
-    if adml != 0 {
-        childlanes[0] = node2lanes(mem, blank_nodes, nw, size_log2 - 1)?;
-        adml &= childlanes[0];
-    }
-    if adml != 0 {
-        childlanes[2] = node2lanes(mem, blank_nodes, ne, size_log2 - 1)?;
-        adml &= childlanes[2];
-    }
-    if adml != 0 {
-        childlanes[6] = node2lanes(mem, blank_nodes, sw, size_log2 - 1)?;
-        adml &= childlanes[6];
-    }
-    if adml != 0 {
-        childlanes[8] = node2lanes(mem, blank_nodes, se, size_log2 - 1)?;
-        adml &= childlanes[8];
-    }
-    if adml == 0 {
-        return Some(0);
+    // Rule out incompatible corners before constructing the overlapping children.
+    for (i, child) in [0, 2, 6, 8].into_iter().zip(parts) {
+        let lanes = node2lanes(mem, blank_nodes, child, size_log2 - 1)?;
+        adml &= lanes.directions;
+        if adml == 0 {
+            return Some(Lanes::default());
+        }
+        childlanes[i] = lanes.occupied;
     }
 
     let pptr_tl = mem.get(nw);
@@ -405,22 +380,17 @@ fn compute_lanes(
         if mem.should_stop() {
             return None;
         }
-        childlanes[i] = node2lanes(mem, blank_nodes, prepared(x), size_log2 - 1)?;
+        let lanes = node2lanes(mem, blank_nodes, prepared(x), size_log2 - 1)?;
+        adml &= lanes.directions;
+        childlanes[i] = lanes.occupied;
     }
-    adml &= childlanes[1] & childlanes[3] & childlanes[4] & childlanes[5] & childlanes[7];
-    let childlanes = childlanes.map(|x| (x >> 32) as u32);
-    let mut lanes = 0u32;
+    let mut lanes = 0u16;
 
-    /*
-     * Lane numbers are modulo 32, with each lane being either
-     * 8 rows, 8 columns, or 8hd (in either diagonal direction)
-     */
-    let a: u32 = if size_log2 - LEAF_SIZE_LOG2 - 2 <= 4 {
-        1 << (size_log2 - LEAF_SIZE_LOG2 - 2)
-    } else {
-        0
-    };
-    let a2 = (2 * a) & 31;
+    // Each lane spans eight rows, columns or half-diagonals. A quarter-tile
+    // offset of 16 lanes or more wraps to zero at every larger level.
+    let shift = size_log2 - LEAF_SIZE_LOG2 - 2;
+    let a = if shift < 4 { 1 << shift } else { 0 };
+    let a2 = 2 * a;
 
     if adml & 0x88 != 0 {
         // Horizontal lanes
@@ -452,35 +422,28 @@ fn compute_lanes(
         lanes |= childlanes[6].rotate_right(a2);
     }
 
-    Some(adml | (u64::from(lanes) << 32))
+    Some(Lanes { directions: adml, occupied: lanes })
 }
 
 /// Check if two universes are provably non-interacting (solitonic).
 /// Thread-safe.
 pub(super) fn is_solitonic(
-    mem: &impl NodeAccess<u64>,
+    mem: &impl NodeAccess<LaneMask>,
     blank_nodes: &BlankNodes,
     idx: (Idx, Idx),
     size_log2: u32,
 ) -> Option<bool> {
     let lanes1 = node2lanes(mem, blank_nodes, idx.0, size_log2)?;
-    if lanes1.trailing_zeros() >= 8 {
+    if lanes1.directions == 0 {
         return Some(false);
     }
     let lanes2 = node2lanes(mem, blank_nodes, idx.1, size_log2)?;
-    if lanes2.trailing_zeros() >= 8 {
-        return Some(false);
-    }
-    let commonlanes = (lanes1 & lanes2) >> 32;
-    if commonlanes != 0 {
-        return Some(false);
-    }
-    Some((((lanes1 >> 4) & lanes2) | ((lanes2 >> 4) & lanes1)) & 15 != 0)
+    Some(lanes1.occupied & lanes2.occupied == 0 && lanes1.directions.rotate_left(4) & lanes2.directions != 0)
 }
 
 /// Merge two non-overlapping universes into a single node. Thread-safe.
 pub(super) fn merge_universes(
-    mem: &impl NodeAccess<u64>,
+    mem: &impl NodeAccess<LaneMask>,
     blank_nodes: &BlankNodes,
     idx: (Idx, Idx),
     size_log2: u32,
@@ -513,7 +476,7 @@ pub(super) fn merge_universes(
 /// The executor's 32x32 base merge keeps using `merge_universes` unchanged.
 /// Returns `None` if an allocating step reaches the store's cancellation limit.
 pub(super) fn merge_final_universes(
-    mem: &NodeStore<u64>,
+    mem: &NodeStore<LaneMask>,
     blank_nodes: &BlankNodes,
     idx: (Idx, Idx),
     size_log2: u32,
@@ -549,7 +512,7 @@ struct MergeCacheEntry {
 }
 
 struct FinalMerge<'a> {
-    mem: &'a NodeStore<u64>,
+    mem: &'a NodeStore<LaneMask>,
     blank_nodes: &'a BlankNodes,
     cache: Vec<MergeCacheEntry>,
     hasher: ahash::RandomState,

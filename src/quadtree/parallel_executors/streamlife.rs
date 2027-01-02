@@ -38,6 +38,7 @@ use super::{
     super::{
         LEAF_SIZE_LOG2, algorithm,
         hashtable::{BinodeCache, BinodeCacheRef, Idx, NodeStoreRef},
+        lanes::LaneMask,
         sharded_statistics::{ExecutionStatistics, set_current_execution_stats, record_last_victim_steal, take_current_execution_stats, Ticks, record_task_duration, record_steal, MetricKind, record_status_claim_fail, record_status_claim_success, record_metric},
         spin::Spinner,
         status,
@@ -306,7 +307,7 @@ struct BiExecutorThread<'a> {
     parker: Parker,
     engine: &'a StreamLifeEngine,
     bicache_ref: BinodeCacheRef<'a>,
-    node_ref: NodeStoreRef<'a, u64>,
+    node_ref: NodeStoreRef<'a, LaneMask>,
     root_status: &'a AtomicU8,
     thread_idx: usize,
     bi_queue: TaskQueue<BiTask>,
@@ -569,7 +570,7 @@ impl BiExecutorThread<'_> {
         // through shard 0 of the underlying `ConcurrentHashTable`, which races
         // on the bump pointer / free list and produces torn slot bodies.
         if data.phase == BiPhase::Entry {
-            // is_solitonic is sync; it spins on node2lanes' status_extra.
+            // is_solitonic is sync; it waits for in-flight lane classification.
             if algorithm::is_solitonic(&self.node_ref, &engine.base.blank_nodes, idx, size_log2)? {
                 data.phase = BiPhase::Solitonic;
                 data.hash_mask = 0b11; // need both i1, i2
@@ -706,12 +707,10 @@ impl BiExecutorThread<'_> {
         let b = engine.base.blank_nodes.get(size_log2);
         let result = if idx.0 == b || idx.1 == b {
             let (i3, ind3) = if idx.0 == b { (i2, idx.1) } else { (i1, idx.0) };
-            // Sync: lane query (kept synchronous in v1; node2lanes uses its
-            // own spinner-on-status_extra for in-flight waits).
             let lanes =
                 algorithm::node2lanes(&self.node_ref, &engine.base.blank_nodes, ind3, size_log2)?;
             let blank_child = engine.base.blank_nodes.get(size_log2 - 1);
-            if lanes & 0xf0 != 0 {
+            if lanes.directions & 0xf0 != 0 {
                 (blank_child, i3)
             } else {
                 (i3, blank_child)
@@ -782,7 +781,7 @@ impl BiExecutorThread<'_> {
             // Sync: lane query on the merged node.
             let lanes =
                 algorithm::node2lanes(&self.node_ref, &engine.base.blank_nodes, merged, size_log2)?;
-            if lanes & 0xf0 != 0 {
+            if lanes.directions & 0xf0 != 0 {
                 (blank_child, i3)
             } else {
                 (i3, blank_child)

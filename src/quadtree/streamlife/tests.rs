@@ -9,7 +9,7 @@ fn capacity_plan_respects_memory_budget() {
         assert!(cache_capacity >= 1usize << cache_log);
         let bucket_bytes = std::mem::size_of::<std::sync::atomic::AtomicU32>() as u64;
         let bytes = bucket_bytes * ((1u64 << node_log) + (1u64 << cache_log))
-            + node_capacity as u64 * std::mem::size_of::<QuadTreeNode<u64>>() as u64
+            + node_capacity as u64 * std::mem::size_of::<QuadTreeNode<LaneMask>>() as u64
             + cache_capacity as u64 * std::mem::size_of::<CacheEntry>() as u64;
         assert!(bytes <= u64::from(mib) << 20);
     }

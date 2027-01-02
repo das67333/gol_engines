@@ -1,7 +1,7 @@
 use super::*;
 use crate::quadtree::hashtable::NodeStore;
 
-fn lane_test_tile(mem: &NodeStore<u64>, blanks: &mut BlankNodes) -> Idx {
+fn lane_test_tile(mem: &NodeStore<LaneMask>, blanks: &mut BlankNodes) -> Idx {
     let empty = blanks.get_mut(LEAF_SIZE_LOG2, mem);
     let glider = mem.find_or_create_leaf_from_u64((1 << 10) | (1 << 19) | (7 << 25));
     let corner = mem.find_or_create_node(empty, empty, empty, glider);
@@ -13,18 +13,18 @@ fn lane_test_tile(mem: &NodeStore<u64>, blanks: &mut BlankNodes) -> Idx {
 #[test]
 fn lane_classification_cancels_and_allows_concurrent_retry() {
     let size_log2 = LEAF_SIZE_LOG2 + 2;
-    let reference = NodeStore::<u64>::new(12, 4096, 4);
+    let reference = NodeStore::<LaneMask>::new(12, 4096, 4);
     let mut reference_blanks = BlankNodes::new();
     let root = lane_test_tile(&reference, &mut reference_blanks);
     let expected = node2lanes(&reference, &reference_blanks, root, size_log2).unwrap();
     assert_ne!(
-        expected & 0xff,
+        expected.directions,
         0,
         "the tile must require directional classification"
     );
 
     // Discover the cancellation boundary, independently of length-shard batching.
-    let probe = NodeStore::<u64>::new(12, 4096, 4);
+    let probe = NodeStore::<LaneMask>::new(12, 4096, 4);
     for cells in 0.. {
         if probe.exceeds_load_factor() {
             break;
@@ -32,7 +32,7 @@ fn lane_classification_cancels_and_allows_concurrent_retry() {
         probe.find_or_create_leaf_from_u64((1 << 63) | cells);
     }
     let last_available = probe.len() - 1;
-    let mut mem = NodeStore::<u64>::new(12, 4096, 4);
+    let mut mem = NodeStore::<LaneMask>::new(12, 4096, 4);
     let mut blanks = BlankNodes::new();
     let root = lane_test_tile(&mem, &mut blanks);
     for cells in 0.. {
@@ -72,13 +72,13 @@ fn lane_classification_cancels_and_allows_concurrent_retry() {
     assert_eq!(node2lanes(&mem, &blanks, root, size_log2), Some(expected));
     assert_eq!(
         node2lanes(&mem, &blanks, blanks.get(size_log2), size_log2),
-        Some(0xffff)
+        Some(Lanes::EMPTY)
     );
 }
 
 #[test]
 fn final_merge_preserves_shared_subtrees_and_empty_roots() {
-    let mem = NodeStore::<u64>::new(10, 1 << 10, 1);
+    let mem = NodeStore::<LaneMask>::new(10, 1 << 10, 1);
     let mut blanks = BlankNodes::new();
     let size_log2 = LEAF_SIZE_LOG2 + 8;
     let blank = blanks.get_mut(size_log2, &mem);
@@ -110,7 +110,7 @@ fn final_merge_preserves_shared_subtrees_and_empty_roots() {
 }
 
 fn one_slot_merge<'a>(
-    mem: &'a NodeStore<u64>,
+    mem: &'a NodeStore<LaneMask>,
     blank_nodes: &'a BlankNodes,
 ) -> FinalMerge<'a> {
     FinalMerge {
@@ -124,7 +124,7 @@ fn one_slot_merge<'a>(
 #[test]
 fn final_merge_stops_when_a_child_exhausts_capacity() {
     // Discover the public cancellation boundary without pinning sharding constants.
-    let probe = NodeStore::<u64>::new(10, 1 << 10, 1);
+    let probe = NodeStore::<LaneMask>::new(10, 1 << 10, 1);
     for cells in 0.. {
         if probe.exceeds_load_factor() {
             break;
@@ -135,7 +135,7 @@ fn final_merge_stops_when_a_child_exhausts_capacity() {
 
     // An empty cache is also the fallback when its allocation fails.
     for cache_entries in [0, 1] {
-        let mem = NodeStore::<u64>::new(10, 1 << 10, 1);
+        let mem = NodeStore::<LaneMask>::new(10, 1 << 10, 1);
         let mut blanks = BlankNodes::new();
         let size_log2 = LEAF_SIZE_LOG2 + 2;
         blanks.get_mut(size_log2, &mem);
@@ -167,7 +167,7 @@ fn final_merge_stops_when_a_child_exhausts_capacity() {
 
 #[test]
 fn final_merge_keeps_blank_and_cached_hits_available_at_capacity() {
-    let mem = NodeStore::<u64>::new(10, 1 << 10, 1);
+    let mem = NodeStore::<LaneMask>::new(10, 1 << 10, 1);
     let mut blanks = BlankNodes::new();
     let size_log2 = LEAF_SIZE_LOG2 + 1;
     let blank = blanks.get_mut(size_log2, &mem);
@@ -192,7 +192,7 @@ fn final_merge_keeps_blank_and_cached_hits_available_at_capacity() {
 
 #[test]
 fn final_merge_collisions_preserve_distinct_repeated_pairs() {
-    let mem = NodeStore::<u64>::new(10, 1 << 10, 1);
+    let mem = NodeStore::<LaneMask>::new(10, 1 << 10, 1);
     let mut blanks = BlankNodes::new();
     let size_log2 = LEAF_SIZE_LOG2 + 2;
     let blank = blanks.get_mut(size_log2, &mem);
@@ -224,7 +224,7 @@ fn final_merge_collisions_preserve_distinct_repeated_pairs() {
 #[test]
 #[should_panic(expected = "universes overlap")]
 fn final_merge_collision_does_not_hide_overlap() {
-    let mem = NodeStore::<u64>::new(10, 1 << 10, 1);
+    let mem = NodeStore::<LaneMask>::new(10, 1 << 10, 1);
     let mut blanks = BlankNodes::new();
     let size_log2 = LEAF_SIZE_LOG2 + 1;
     blanks.get_mut(size_log2, &mem);
@@ -243,7 +243,7 @@ fn final_merge_collision_does_not_hide_overlap() {
 #[test]
 #[should_panic(expected = "universes overlap")]
 fn final_merge_rejects_overlapping_shared_subtrees() {
-    let mem = NodeStore::<u64>::new(10, 1 << 10, 1);
+    let mem = NodeStore::<LaneMask>::new(10, 1 << 10, 1);
     let mut blanks = BlankNodes::new();
     let size_log2 = LEAF_SIZE_LOG2 + 3;
     blanks.get_mut(size_log2, &mem);

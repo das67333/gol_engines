@@ -2,6 +2,7 @@ use super::{
     LEAF_SIZE_LOG2, algorithm,
     hashlife::HashLifeEngine,
     hashtable::{BinodeCache, CacheEntry, Idx},
+    lanes::LaneMask,
     node::QuadTreeNode,
     parallel_executors::StreamLifeExecutor,
 };
@@ -15,7 +16,7 @@ use num_bigint::BigInt;
 /// results of `update_binode` function.
 /// Has the same minimum field size as [`HashLifeEngine`](crate::HashLifeEngine): 16x16 cells.
 pub struct StreamLifeEngine {
-    pub(super) base: HashLifeEngine<u64>,
+    pub(super) base: HashLifeEngine<LaneMask>,
     // streamlife-specific
     biroot: Option<(Idx, Idx)>,
     pub(super) bicache: BinodeCache,
@@ -61,7 +62,7 @@ impl StreamLifeEngine {
     fn capacity_plan(mem_limit_mib: u32) -> (u32, usize, u32, usize) {
         let budget = u64::from(mem_limit_mib) << 20;
         let bucket_bytes = std::mem::size_of::<std::sync::atomic::AtomicU32>() as u64;
-        let node_entry_bytes = std::mem::size_of::<QuadTreeNode<u64>>() as u64;
+        let node_entry_bytes = std::mem::size_of::<QuadTreeNode<LaneMask>>() as u64;
         let cache_entry_bytes = std::mem::size_of::<CacheEntry>() as u64;
         let node_bytes = bucket_bytes + node_entry_bytes;
         let cache_bytes = bucket_bytes + cache_entry_bytes;
@@ -139,7 +140,7 @@ impl GoLEngine for StreamLifeEngine {
         let (node_log, node_capacity, cache_log, cache_capacity) =
             Self::capacity_plan(mem_limit_mib);
         Self {
-            base: HashLifeEngine::<u64>::with_capacity(node_log, node_capacity, threads_cnt),
+            base: HashLifeEngine::<LaneMask>::with_capacity(node_log, node_capacity, threads_cnt),
             biroot: None,
             bicache: BinodeCache::new(cache_log, cache_capacity, threads_cnt),
         }
