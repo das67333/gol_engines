@@ -80,7 +80,7 @@ pub(super) struct QuadTreeNode<Meta> {
     pub(super) cache: CacheField<Idx>,
     /// Chain pointer for the hashtable bucket; doubles as free-list link.
     pub(super) next: AtomicU32,
-    /// Processing status (see `hashlife_executor` for state machine).
+    /// Processing status (see [`super::status`]).
     pub(super) status: AtomicU8,
     /// StreamLife publishes these direction flags with a release store to the lane mask.
     pub(super) directions: AtomicU8,

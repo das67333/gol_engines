@@ -232,7 +232,7 @@ pub(super) fn four_children_overlapping<Meta: Default + Sync>(
 /// The direction map `dmap` checks whether the center 8×8 result (simulated 4
 /// steps forward) matches the center pattern shifted by ±1 or ±2 cells in each
 /// of the 8 compass directions. Each matching shift sets a bit in `dmap`.
-/// A nonempty center occupies two orthogonal lanes or three diagonal lanes.
+/// A nonempty directional center occupies two orthogonal lanes or three diagonal lanes.
 fn determine_direction<Meta: Default + Sync>(
     mem: &impl NodeAccess<Meta>,
     nw: Idx,

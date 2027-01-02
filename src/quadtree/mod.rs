@@ -20,7 +20,7 @@ const LEAF_SIZE_LOG2: u32 = LEAF_SIZE.ilog2();
 ///
 /// Async lifecycle of a single node
 /// ```text
-///     NOT_STARTED ── CAS ──► PROCESSING ── store ──► PENDING
+///     NOT_STARTED ── CAS ──► PROCESSING ─fetch_xor─► PENDING
 ///                            (init barrier;          (pd installed;
 ///                             pd not yet            pushers may grab
 ///                             installed)            DEPS_LOCK)
@@ -43,7 +43,7 @@ mod status {
     /// Brief, exclusive barrier. Used for both async init (between claim and
     /// publication of `ProcessingData`) and async finish (between draining the
     /// dependents list and publishing the cached value). Pushers spin while
-    /// this bit is set. Also used by the synchronous code paths.
+    /// this bit is set.
     pub const PROCESSING: u8 = 0b0000_0001;
     /// `ProcessingData` is installed and no thread is actively computing the
     /// node. Pushers may register dependents under [`DEPS_LOCK`].
