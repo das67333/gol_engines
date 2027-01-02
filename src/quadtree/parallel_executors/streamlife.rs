@@ -167,7 +167,7 @@ impl<'a> StreamLifeExecutor<'a> {
         let bicache = &self.engine.bicache;
 
         // Look up root entry
-        let root_idx = bicache.entry(self.biroot);
+        let root_idx = bicache.entry(self.biroot, self.size_log2);
         let root_status = bicache.get(root_idx).status();
 
         if is_finished(root_status) {
@@ -839,7 +839,7 @@ impl BiExecutorThread<'_> {
                 Some(ChildResult::Pending)
             };
         }
-        let child_idx = self.bicache_ref.entry(key);
+        let child_idx = self.bicache_ref.entry(key, size_log2);
         let child_entry = self.bicache_ref.get(child_idx);
         if is_finished(child_entry.status()) {
             return Some(ChildResult::Ready(child_entry.payload().get_value()));
@@ -1153,19 +1153,14 @@ fn handle_bi_dependency(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::victim_probe_order;
-
-    #[test]
-    fn victim_probe_order_covers_other_workers_once() {
-        for worker_count in [1, 2, 3, 4, 8, 16, 31, 64] {
-            for thread_idx in 0..worker_count {
-                let mut probe_order = victim_probe_order(worker_count, thread_idx);
-                probe_order.sort_unstable();
-                let other_workers: Vec<_> = (0..worker_count).filter(|&i| i != thread_idx).collect();
-                assert_eq!(probe_order, other_workers);
-            }
+#[test]
+fn victim_probe_order_covers_other_workers_once() {
+    for worker_count in [1, 2, 3, 4, 8, 16, 31, 64] {
+        for thread_idx in 0..worker_count {
+            let mut probe_order = victim_probe_order(worker_count, thread_idx);
+            probe_order.sort_unstable();
+            let other_workers: Vec<_> = (0..worker_count).filter(|&i| i != thread_idx).collect();
+            assert_eq!(probe_order, other_workers);
         }
     }
 }

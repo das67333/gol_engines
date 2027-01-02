@@ -60,6 +60,9 @@ mod status {
     /// GC mark bit. Set during the mark phase of garbage collection to
     /// identify reachable nodes. Cleared during sweep.
     pub const GC_MARK: u8 = 0b0010_0000;
+
+    /// Optional StreamLife subtree. The result slot holds the first transition level to reach it.
+    pub const STRUCTURE_MARK: u8 = 0b0100_0000;
 }
 
 pub use streamlife::StreamLifeEngine;

@@ -16,9 +16,10 @@
 //!
 //! ## Cache Field
 //!
-//! The `cache` field is a [`CacheField`] that serves dual purposes:
+//! The `cache` field is a [`CacheField`]:
 //! - During processing: type-erased pointer to processing data (defined in executor modules).
 //! - After completion: cached result [`Idx`].
+//! - During StreamLife GC: the first level to reach a structure-only node.
 //!
 //! ## Hashtable chain link
 //!
@@ -70,7 +71,7 @@ pub(super) struct QuadTreeNode<Meta> {
     pub(super) sw: Idx,
     /// Southeast child; **zero on leaves** (leaf marker).
     pub(super) se: Idx,
-    /// Cache: either processing data pointer or result Idx.
+    /// Processing data, cached result, or temporary GC level.
     pub(super) cache: CacheField<Idx>,
     /// Chain pointer for the hashtable bucket; doubles as free-list link.
     pub(super) next: AtomicU32,
@@ -102,7 +103,6 @@ impl<Meta> QuadTreeNode<Meta> {
 
     /// True if this node is a leaf. Leaves have `sw == 0 && se == 0`;
     /// internal nodes always have non-null children (Idx 0 is null).
-    #[allow(dead_code)]
     pub(super) fn is_leaf(&self) -> bool {
         self.sw == 0
     }

@@ -11,7 +11,7 @@ impl StreamLifeExecutor<'_> {
         };
         let mem = &self.engine.base.mem;
         let bicache = &self.engine.bicache;
-        let root_idx = bicache.entry(self.biroot);
+        let root_idx = bicache.entry(self.biroot, self.size_log2);
         let root = bicache.get(root_idx);
         if is_finished(root.status()) {
             let (a, b) = root.payload().get_value();

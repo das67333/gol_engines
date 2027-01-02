@@ -221,22 +221,27 @@ impl<Meta: Default + Sync> NodeStore<Meta> {
     /// Cached computation results are invalidated.
     pub fn gc(&mut self, roots: &[(Idx, u32)]) {
         self.mark(roots, false);
-        self.sweep(false);
+        self.sweep(false, None);
     }
 
     /// If requested, follow completed results; the caller must keep their
     /// update-size context valid. Preserving work also requires marking every
     /// pending input, intermediate node, and unconsumed result.
-    pub fn mark(&self, roots: &[(Idx, u32)], retain_results: bool) {
+    pub fn mark(&self, roots: &[(Idx, u32)], retain_results: bool) -> usize {
         let threads_cnt = self.inner.thread_states.len();
-        GcMarkExecutor::new(self, roots, GcMarkOptions { threads_cnt, retain_results }).run();
+        GcMarkExecutor::new(self, roots, GcMarkOptions { threads_cnt, retain_results }).run()
     }
 
-    pub fn sweep(&mut self, retain_results: bool) {
+    pub fn sweep(&mut self, retain_results: bool, min_level: Option<u32>) {
         // Sweep removes unmarked entries and clears transient status bits.
         // StreamLife directions and masks depend only on the immutable cell structure and survive GC.
         GcSweepExecutor::new(&mut self.inner).run(|entry| {
             let old = entry.status.load(Ordering::Relaxed);
+            if old == status::STRUCTURE_MARK {
+                let level = entry.cache.get_value();
+                entry.status.store(status::NOT_STARTED, Ordering::Relaxed);
+                return min_level.is_none_or(|cutoff| level < cutoff);
+            }
             if old & status::GC_MARK == 0 {
                 assert_eq!(old & status::PENDING, 0, "pending node was not rooted");
                 return true;

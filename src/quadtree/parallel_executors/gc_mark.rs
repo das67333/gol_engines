@@ -38,27 +38,31 @@ impl<'a, Meta: Default + Sync> GcMarkExecutor<'a, Meta> {
         }
     }
 
-    pub fn run(&self) {
+    pub fn run(&self) -> usize {
         let timer = std::time::Instant::now();
         let (queues, stealers) = new_work_queues(self.threads_cnt);
         let pending = AtomicUsize::new(self.roots.len());
         seed_roots(&queues[0], self.roots);
 
-        std::thread::scope(|scope| {
+        let count = std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
             for queue in queues {
                 let worker = MarkWorker {
                     mem: self.mem,
                     queue,
                     stealers: &stealers,
                     pending: &pending,
+                    count: 0,
                     local: Vec::new(),
                     retain_results: self.retain_results,
                 };
-                scope.spawn(move || worker.run());
+                jobs.push(scope.spawn(move || worker.run()));
             }
+            jobs.into_iter().map(|job| job.join().unwrap()).sum()
         });
 
         println!("Time spent on gc mark executor: {:?}", timer.elapsed());
+        count
     }
 }
 
@@ -84,12 +88,13 @@ struct MarkWorker<'a, 'b, Meta: Default + Sync> {
     queue: Worker<(Idx, u32)>,
     stealers: &'b [Stealer<(Idx, u32)>],
     pending: &'b AtomicUsize,
+    count: usize,
     local: Vec<(Idx, u32)>,
     retain_results: bool,
 }
 
 impl<Meta: Default + Sync> MarkWorker<'_, '_, Meta> {
-    fn run(mut self) {
+    fn run(mut self) -> usize {
         loop {
             match self.next_item() {
                 Some((idx, sl2)) => self.visit(idx, sl2),
@@ -97,6 +102,7 @@ impl<Meta: Default + Sync> MarkWorker<'_, '_, Meta> {
                 None => std::thread::yield_now(),
             }
         }
+        self.count
     }
 
     fn next_item(&self) -> Option<(Idx, u32)> {
@@ -119,7 +125,9 @@ impl<Meta: Default + Sync> MarkWorker<'_, '_, Meta> {
                 continue;
             }
             let prev = node.status.fetch_or(status::GC_MARK, Ordering::Relaxed);
-            if prev & status::GC_MARK == 0 && sl2 > LEAF_SIZE_LOG2 {
+            if prev & status::GC_MARK != 0 { continue; }
+            self.count += 1;
+            if sl2 > LEAF_SIZE_LOG2 {
                 self.local
                     .extend(node.parts().map(|child| (child, sl2 - 1)));
                 if self.retain_results && prev & status::FINISHED != 0 {

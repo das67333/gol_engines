@@ -3,6 +3,8 @@ use super::node_store::{NodeStore, ShardedRef};
 use super::super::{lanes::LaneMask, parallel_executors::GcSweepExecutor, status};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
+mod retention;
+
 pub struct CacheEntry {
     key: (Idx, Idx),
     /// Dual-purpose field: computed binode result or processing data pointer.
@@ -10,6 +12,7 @@ pub struct CacheEntry {
     /// Chain pointer (also free-list link when freed).
     next: AtomicU32,
     status: AtomicU8,
+    level: u16,
 }
 
 impl Default for CacheEntry {
@@ -19,6 +22,7 @@ impl Default for CacheEntry {
             payload: CacheField::default(),
             next: AtomicU32::new(NULL_IDX),
             status: AtomicU8::new(0),
+            level: 0,
         }
     }
 }
@@ -125,20 +129,21 @@ impl BinodeCache {
 
     /// Find or create a cache entry for the given binode key.
     /// Returns `(index, was_inserted)`.
-    fn entry_inner(&self, shard: &Shard<'_>, key: (Idx, Idx)) -> (Idx, bool) {
+    fn entry_inner(&self, shard: &Shard<'_>, key: (Idx, Idx), size_log2: u32) -> (Idx, bool) {
         self.inner.find_or_create(
             self.hash(key),
             shard,
             |slot| slot.key == key,
             |slot| unsafe {
                 (*slot).key = key;
+                (*slot).level = u16::try_from(size_log2).unwrap_or(u16::MAX);
             },
         )
     }
 
     /// Find or create a cache entry. Uses the global (non-sharded) length counter.
-    pub fn entry(&self, key: (Idx, Idx)) -> Idx {
-        let (idx, inserted) = self.entry_inner(&Shard::MAIN, key);
+    pub fn entry(&self, key: (Idx, Idx), size_log2: u32) -> Idx {
+        let (idx, inserted) = self.entry_inner(&Shard::MAIN, key, size_log2);
         if inserted {
             self.inner.increment_length();
         }
@@ -157,9 +162,9 @@ impl BinodeCache {
         }
     }
 
-    /// Keep rooted pending work and finished pairs whose keys and results survive node GC.
+    /// Keep pending work, complete selected levels and pairs rooted by the interrupted update.
     /// Workers have joined; run after marking and before recycling node indices.
-    pub fn retain_marked<Meta: Default + Sync>(&mut self, nodes: &NodeStore<Meta>) {
+    pub fn retain_marked(&mut self, nodes: &NodeStore<LaneMask>, min_level: Option<u32>) {
         GcSweepExecutor::new(&mut self.inner).run(|entry| {
             let state = entry.status().load(Ordering::Relaxed);
             if state & status::PENDING != 0 {
@@ -170,9 +175,12 @@ impl BinodeCache {
             if state != status::FINISHED {
                 return true;
             }
-            let (a, b) = entry.key();
-            let (x, y) = entry.payload().get_value();
-            ![a, b, x, y].into_iter().all(|idx| nodes.get(idx).status.load(Ordering::Relaxed) & status::GC_MARK != 0)
+            if entry.should_retain(nodes, min_level) {
+                return false;
+            }
+            // Future scans of allocated chunks also see recycled slots.
+            entry.status().store(status::NOT_STARTED, Ordering::Relaxed);
+            true
         });
     }
 
@@ -202,8 +210,8 @@ pub type BinodeCacheRef<'a> = ShardedRef<'a, BinodeCache>;
 
 impl BinodeCacheRef<'_> {
     /// Find or create a cache entry. Uses the per-thread sharded length counter.
-    pub fn entry(&self, key: (Idx, Idx)) -> Idx {
-        let (idx, inserted) = self.base.entry_inner(&self.shard, key);
+    pub fn entry(&self, key: (Idx, Idx), size_log2: u32) -> Idx {
+        let (idx, inserted) = self.base.entry_inner(&self.shard, key, size_log2);
         if inserted {
             self.length_shard.increment();
         }

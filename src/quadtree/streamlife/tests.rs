@@ -26,7 +26,7 @@ fn either_table_can_use_most_of_the_entry_budget() {
         })
         .collect();
     for i in 0..=bytes / pair_bytes {
-        engine.bicache.entry((inputs[i / inputs.len()], inputs[i % inputs.len()]));
+        engine.bicache.entry((inputs[i / inputs.len()], inputs[i % inputs.len()]), 4);
         if engine.should_stop() { break; }
     }
     assert!(engine.should_stop());
@@ -34,7 +34,7 @@ fn either_table_can_use_most_of_the_entry_budget() {
     assert!(used > bytes / 2);
     assert!(used + mem.len() * node_bytes <= bytes);
 
-    engine.collect_preserving_work(&[(engine.base.root, engine.base.size_log2)]);
+    engine.collect_preserving_work(&[(engine.base.root, engine.base.size_log2)], true);
     assert!(engine.base.mem.capacity() * node_bytes + engine.bicache.capacity() * pair_bytes <= bytes);
     assert!(!engine.should_stop());
 
