@@ -37,7 +37,7 @@ mod recovery;
 use super::{
     super::{
         LEAF_SIZE_LOG2, algorithm,
-        hashtable::{BinodeCache, BinodeCacheRef, Idx, NodeStoreRef},
+        hashtable::{BinodeCache, BinodeCacheRef, Idx, NodeAccess, NodeStoreRef},
         lanes::LaneMask,
         sharded_statistics::{ExecutionStatistics, set_current_execution_stats, record_last_victim_steal, take_current_execution_stats, Ticks, record_task_duration, record_steal, MetricKind, record_status_claim_fail, record_status_claim_success, record_metric},
         spin::Spinner,
@@ -206,6 +206,7 @@ impl<'a> StreamLifeExecutor<'a> {
             }
         }
 
+        let budget = bicache.budget(&self.engine.base.mem);
         let (parking, parkers) = Parking::new(num_threads);
         let mut total_stats = ExecutionStatistics::new();
         thread::scope(|scope| {
@@ -216,12 +217,16 @@ impl<'a> StreamLifeExecutor<'a> {
                 .zip(parkers)
                 .enumerate()
             {
+                let mut node_ref = self.engine.base.mem.create_ref(thread_idx);
+                let mut bicache_ref = bicache.create_ref(thread_idx);
+                node_ref.shard.budget = budget.as_ref();
+                bicache_ref.shard.budget = budget.as_ref();
                 let executor_thread = BiExecutorThread {
                     parking: &parking,
                     parker,
                     engine: self.engine,
-                    bicache_ref: bicache.create_ref(thread_idx),
-                    node_ref: self.engine.base.mem.create_ref(thread_idx),
+                    bicache_ref,
+                    node_ref,
                     root_status,
                     thread_idx,
                     bi_queue,
@@ -237,7 +242,7 @@ impl<'a> StreamLifeExecutor<'a> {
             }
         });
 
-        if self.engine.base.mem.should_stop() || bicache.exceeds_load_factor() {
+        if self.engine.should_stop() {
             return None;
         }
 
@@ -440,7 +445,7 @@ impl BiExecutorThread<'_> {
     }
 
     fn cancelled(&self) -> bool {
-        self.engine.base.mem.should_stop() || self.bicache_ref.exceeds_load_factor()
+        self.node_ref.should_stop() || self.bicache_ref.exceeds_load_factor()
     }
 
     fn pop_local_task(&self) -> Option<ReadyTask> {

@@ -1,7 +1,7 @@
-use super::base::{CacheField, ConcurrentHashTable, HashtableSlot, Idx, NULL_IDX};
-use super::node_store::{ShardedRef, NodeStore};
-use super::super::{parallel_executors::GcSweepExecutor, status};
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use super::base::{CacheField, ConcurrentHashTable, HashtableSlot, Idx, NULL_IDX, Shard};
+use super::node_store::{NodeStore, ShardedRef};
+use super::super::{lanes::LaneMask, parallel_executors::GcSweepExecutor, status};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 pub struct CacheEntry {
     key: (Idx, Idx),
@@ -47,16 +47,69 @@ impl CacheEntry {
     }
 }
 
+/// Shared only by the workers in one executor run.
+pub(in crate::quadtree) struct ChunkBudget<'a> {
+    nodes: &'a NodeStore<LaneMask>,
+    pairs: &'a BinodeCache,
+    pub(super) full: AtomicBool,
+}
+
+impl ChunkBudget<'_> {
+    pub(super) fn check(&self) {
+        if self.pairs.exceeds_budget(self.nodes) {
+            self.full.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Caches results of `StreamLife`'s `update_binode` operation.
 pub struct BinodeCache {
     inner: ConcurrentHashTable<CacheEntry>,
+    shared_limit: Option<usize>,
 }
 
 impl BinodeCache {
     pub fn new(cap_log2: u32, entry_capacity: usize, threads_cnt: usize) -> Self {
         Self {
             inner: ConcurrentHashTable::new(cap_log2, entry_capacity, threads_cnt),
+            shared_limit: None,
         }
+    }
+
+    /// Sweeping recycles slots within their original table. Only unallocated bytes
+    /// can be shared, so count the chunks each table owns, including partial ones.
+    pub fn share_budget(&mut self, nodes: &mut NodeStore<LaneMask>, bytes: usize) {
+        let nodes = &mut nodes.inner;
+        let pairs = &mut self.inner;
+        let node_bytes = nodes.chunk_bytes();
+        // Even a tiny budget must allow the first pair to be inserted.
+        let pair_bytes = pairs.chunk_bytes().max(ConcurrentHashTable::<CacheEntry>::CHUNK_BYTES);
+        let used = node_bytes + pair_bytes;
+        if used < bytes {
+            self.shared_limit = Some(bytes);
+            nodes.set_byte_limit(bytes - pair_bytes);
+            pairs.set_byte_limit(bytes - node_bytes);
+        } else {
+            // In-flight tasks can cross the budget. Reuse the chunks under fixed live limits.
+            self.shared_limit = None;
+            let share = |size: usize| (size as u128 * bytes as u128 / used as u128) as usize;
+            nodes.set_byte_limit(share(node_bytes));
+            pairs.set_byte_limit(share(pair_bytes));
+        }
+    }
+
+    pub(in crate::quadtree) fn budget<'a>(&'a self, nodes: &'a NodeStore<LaneMask>) -> Option<ChunkBudget<'a>> {
+        self.shared_limit.map(|_| ChunkBudget {
+            nodes,
+            pairs: self,
+            full: AtomicBool::new(self.exceeds_budget(nodes)),
+        })
+    }
+
+    pub fn exceeds_budget(&self, nodes: &NodeStore<LaneMask>) -> bool {
+        // Chunk counts only grow while workers run. The executor checks again after joining.
+        self.inner.exceeds_load_factor()
+            || self.shared_limit.is_some_and(|limit| nodes.inner.chunk_bytes() + self.inner.chunk_bytes() > limit)
     }
 
     fn hash(&self, key: (Idx, Idx)) -> usize {
@@ -72,10 +125,10 @@ impl BinodeCache {
 
     /// Find or create a cache entry for the given binode key.
     /// Returns `(index, was_inserted)`.
-    fn entry_inner(&self, shard_idx: usize, key: (Idx, Idx)) -> (Idx, bool) {
+    fn entry_inner(&self, shard: &Shard<'_>, key: (Idx, Idx)) -> (Idx, bool) {
         self.inner.find_or_create(
             self.hash(key),
-            shard_idx,
+            shard,
             |slot| slot.key == key,
             |slot| unsafe {
                 (*slot).key = key;
@@ -85,7 +138,7 @@ impl BinodeCache {
 
     /// Find or create a cache entry. Uses the global (non-sharded) length counter.
     pub fn entry(&self, key: (Idx, Idx)) -> Idx {
-        let (idx, inserted) = self.entry_inner(0, key);
+        let (idx, inserted) = self.entry_inner(&Shard::MAIN, key);
         if inserted {
             self.inner.increment_length();
         }
@@ -99,7 +152,7 @@ impl BinodeCache {
     pub fn create_ref(&self, shard_idx: usize) -> BinodeCacheRef<'_> {
         ShardedRef {
             base: self,
-            shard_idx,
+            shard: Shard { index: shard_idx, budget: None },
             length_shard: self.inner.shard(shard_idx),
         }
     }
@@ -143,19 +196,14 @@ impl BinodeCache {
     pub fn for_each_idx(&self, f: impl FnMut(Idx)) {
         self.inner.for_each_idx(f);
     }
-
-    pub fn exceeds_load_factor(&self) -> bool {
-        self.inner.exceeds_load_factor()
-    }
 }
 
-/// Type alias for per-thread `BinodeCache` references.
 pub type BinodeCacheRef<'a> = ShardedRef<'a, BinodeCache>;
 
 impl BinodeCacheRef<'_> {
     /// Find or create a cache entry. Uses the per-thread sharded length counter.
     pub fn entry(&self, key: (Idx, Idx)) -> Idx {
-        let (idx, inserted) = self.base.entry_inner(self.shard_idx, key);
+        let (idx, inserted) = self.base.entry_inner(&self.shard, key);
         if inserted {
             self.length_shard.increment();
         }
@@ -167,6 +215,6 @@ impl BinodeCacheRef<'_> {
     }
 
     pub fn exceeds_load_factor(&self) -> bool {
-        self.base.exceeds_load_factor()
+        self.base.inner.exceeds_load_factor()
     }
 }

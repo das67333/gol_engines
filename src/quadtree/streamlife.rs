@@ -20,14 +20,21 @@ pub struct StreamLifeEngine {
     // streamlife-specific
     biroot: Option<(Idx, Idx)>,
     pub(super) bicache: BinodeCache,
+    entry_budget: usize,
 }
 
 impl StreamLifeEngine {
+    pub(super) fn should_stop(&self) -> bool {
+        self.base.mem.should_stop() || self.bicache.exceeds_budget(&self.base.mem)
+    }
+
     fn run_executor(&mut self, biroot: (Idx, Idx), rollback_roots: &[(Idx, u32)]) -> Option<(Idx, Idx)> {
         let mut paused = None;
         loop {
             let executor = StreamLifeExecutor::new(self, biroot, self.base.size_log2);
             if let Some(result) = executor.run(paused.take()) {
+                // The final merge allocates only nodes. Account for all chunks claimed by pairs.
+                self.bicache.share_budget(&mut self.base.mem, self.entry_budget);
                 return Some(result);
             }
             if self.base.mem.cancellation.is_cancelled() { return None; }
@@ -37,7 +44,7 @@ impl StreamLifeEngine {
             self.collect_preserving_work(&work.roots);
             self.base.blank_nodes.get_mut(self.base.size_log2, &self.base.mem);
             println!("StreamLife resume GC: {:?} -> {:?}", before, (self.base.mem.len(), self.bicache.len()));
-            if self.base.mem.should_stop() || self.bicache.exceeds_load_factor() || !work.can_resume() {
+            if self.should_stop() || !work.can_resume() {
                 return None;
             }
             paused = Some(work);
@@ -46,6 +53,7 @@ impl StreamLifeEngine {
 
     /// Workers have joined and every pending input, scratch node, and result is rooted.
     fn collect_preserving_work(&mut self, roots: &[(Idx, u32)]) {
+        self.bicache.share_budget(&mut self.base.mem, self.entry_budget);
         self.base.mem.mark(roots, true);
         self.bicache.retain_marked(&self.base.mem);
         self.base.mem.sweep(true);
@@ -55,11 +63,11 @@ impl StreamLifeEngine {
     fn reset_stream_cache(&mut self) {
         self.biroot = None;
         self.bicache.clear();
+        self.bicache.share_budget(&mut self.base.mem, self.entry_budget);
     }
 
-    // Balance the stores by bytes. Buckets are powers of two; entry storage uses the remainder.
-    // This accounts for buckets and live entries, excluding allocator chunk slack and metadata.
-    fn capacity_plan(mem_limit_mib: u32) -> (u32, usize, u32, usize) {
+    // Choose the fixed bucket arrays. Both tables can use the remaining bytes for entries.
+    fn capacity_plan(mem_limit_mib: u32) -> (u32, u32, usize) {
         let budget = u64::from(mem_limit_mib) << 20;
         let bucket_bytes = std::mem::size_of::<std::sync::atomic::AtomicU32>() as u64;
         let node_entry_bytes = std::mem::size_of::<QuadTreeNode<LaneMask>>() as u64;
@@ -81,19 +89,9 @@ impl StreamLifeEngine {
         }
         let node_buckets = 1u64 << best.0;
         let cache_buckets = 1u64 << best.1;
-        let minimum_nodes = node_bytes * node_buckets;
-        let minimum_cache = cache_bytes * cache_buckets;
-        let budget = budget.max(minimum_nodes + minimum_cache);
-        let node_budget = (budget / 2).clamp(minimum_nodes, budget - minimum_cache);
-        let node_capacity = (node_budget - bucket_bytes * node_buckets) / node_entry_bytes;
-        let cache_capacity =
-            (budget - node_budget - bucket_bytes * cache_buckets) / cache_entry_bytes;
-        (
-            best.0,
-            node_capacity as usize,
-            best.1,
-            cache_capacity as usize,
-        )
+        let budget = budget.max(node_bytes + cache_bytes);
+        let entries = budget - bucket_bytes * (node_buckets + cache_buckets);
+        (best.0, best.1, usize::try_from(entries).expect("entry budget exceeds the address space"))
     }
 
     fn add_frame(&mut self, dx: &mut BigInt, dy: &mut BigInt) -> Option<()> {
@@ -137,13 +135,12 @@ impl StreamLifeEngine {
 
 impl GoLEngine for StreamLifeEngine {
     fn new(mem_limit_mib: u32, threads_cnt: usize) -> Self {
-        let (node_log, node_capacity, cache_log, cache_capacity) =
-            Self::capacity_plan(mem_limit_mib);
-        Self {
-            base: HashLifeEngine::<LaneMask>::with_capacity(node_log, node_capacity, threads_cnt),
-            biroot: None,
-            bicache: BinodeCache::new(cache_log, cache_capacity, threads_cnt),
-        }
+        let (node_log, cache_log, bytes) = Self::capacity_plan(mem_limit_mib);
+        let node_capacity = bytes / size_of::<QuadTreeNode<LaneMask>>();
+        let mut base = HashLifeEngine::with_capacity(node_log, node_capacity, threads_cnt);
+        let mut bicache = BinodeCache::new(cache_log, bytes / size_of::<CacheEntry>(), threads_cnt);
+        bicache.share_budget(&mut base.mem, bytes);
+        Self { base, biroot: None, bicache, entry_budget: bytes }
     }
 
     fn load_pattern(&mut self, pattern: &Pattern, topology: Topology) -> Result<()> {
@@ -237,8 +234,7 @@ impl GoLEngine for StreamLifeEngine {
         let nodes_before = self.base.mem.len();
         let bicache_before = self.bicache.len();
         let t = std::time::Instant::now();
-        self.bicache.clear();
-        self.biroot = None;
+        self.reset_stream_cache();
         self.base.run_gc();
         let elapsed = t.elapsed();
         let nodes_after = self.base.mem.len();

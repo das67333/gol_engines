@@ -5,7 +5,7 @@ use super::{
         sharded_statistics::LengthShard,
         status,
     },
-    base::{ConcurrentHashTable, Idx, NULL_IDX, compute_hash},
+    base::{ConcurrentHashTable, Idx, NULL_IDX, Shard, compute_hash},
 };
 use std::sync::atomic::Ordering;
 
@@ -22,17 +22,16 @@ pub trait NodeAccess<Meta: Default + Sync> {
 /// Per-thread reference to a store that uses local sharding for length
 /// tracking *and* per-thread chunk allocation.
 pub struct ShardedRef<'a, S> {
-    pub base: &'a S,
-    pub shard_idx: usize,
-    pub length_shard: LengthShard<'a>,
+    pub(super) base: &'a S,
+    pub(in crate::quadtree) shard: Shard<'a>,
+    pub(super) length_shard: LengthShard<'a>,
 }
 
-/// Type alias for per-thread `NodeStore` references.
 pub type NodeStoreRef<'a, Meta> = ShardedRef<'a, NodeStore<Meta>>;
 
 /// Stores the nodes of the quadtree.
 pub struct NodeStore<Meta> {
-    inner: ConcurrentHashTable<QuadTreeNode<Meta>>,
+    pub(super) inner: ConcurrentHashTable<QuadTreeNode<Meta>>,
     pub(in crate::quadtree) cancellation: crate::CancellationToken,
 }
 
@@ -73,7 +72,7 @@ impl<Meta: Default + Sync> NodeStore<Meta> {
 
     /// Find a leaf node with the given parts (4×4 grids as 16-bit integers).
     pub fn find_or_create_leaf_from_parts(&self, nw: u16, ne: u16, sw: u16, se: u16) -> Idx {
-        let (result, inserted) = self.find_or_create_leaf_from_parts_inner(0, nw, ne, sw, se);
+        let (result, inserted) = self.find_or_create_leaf_from_parts_inner(&Shard::MAIN, nw, ne, sw, se);
         if inserted {
             self.inner.increment_length();
         }
@@ -82,7 +81,7 @@ impl<Meta: Default + Sync> NodeStore<Meta> {
 
     fn find_or_create_leaf_from_parts_inner(
         &self,
-        shard_idx: usize,
+        shard: &Shard<'_>,
         nw: u16,
         ne: u16,
         sw: u16,
@@ -110,19 +109,19 @@ impl<Meta: Default + Sync> NodeStore<Meta> {
             shift += 4;
         }
 
-        self.find_or_create_leaf_from_u64_inner(shard_idx, cells)
+        self.find_or_create_leaf_from_u64_inner(shard, cells)
     }
 
     /// Find a leaf node with the given cells (8×8 grid as 64-bit integer).
     pub fn find_or_create_leaf_from_u64(&self, value: u64) -> Idx {
-        let (result, inserted) = self.find_or_create_leaf_from_u64_inner(0, value);
+        let (result, inserted) = self.find_or_create_leaf_from_u64_inner(&Shard::MAIN, value);
         if inserted {
             self.inner.increment_length();
         }
         result
     }
 
-    fn find_or_create_leaf_from_u64_inner(&self, shard_idx: usize, value: u64) -> (Idx, bool) {
+    fn find_or_create_leaf_from_u64_inner(&self, shard: &Shard<'_>, value: u64) -> (Idx, bool) {
         let rows = value.to_le_bytes();
         let nw = u32::from_le_bytes(rows[0..4].try_into().unwrap());
         let ne = u32::from_le_bytes(rows[4..8].try_into().unwrap());
@@ -130,7 +129,7 @@ impl<Meta: Default + Sync> NodeStore<Meta> {
         let hash = compute_hash(nw, ne, 0, 0);
         self.inner.find_or_create(
             hash,
-            shard_idx,
+            shard,
             |slot| (slot.nw, slot.ne, slot.sw, slot.se) == (nw, ne, 0, 0),
             |slot| unsafe {
                 (*slot).nw = nw;
@@ -147,7 +146,7 @@ impl<Meta: Default + Sync> NodeStore<Meta> {
 
     /// Find a node with the given children. If not found, it is created.
     pub fn find_or_create_node(&self, nw: Idx, ne: Idx, sw: Idx, se: Idx) -> Idx {
-        let (result, inserted) = self.find_or_create_node_inner(0, nw, ne, sw, se);
+        let (result, inserted) = self.find_or_create_node_inner(&Shard::MAIN, nw, ne, sw, se);
         if inserted {
             self.inner.increment_length();
         }
@@ -156,7 +155,7 @@ impl<Meta: Default + Sync> NodeStore<Meta> {
 
     fn find_or_create_node_inner(
         &self,
-        shard_idx: usize,
+        shard: &Shard<'_>,
         nw: Idx,
         ne: Idx,
         sw: Idx,
@@ -169,7 +168,7 @@ impl<Meta: Default + Sync> NodeStore<Meta> {
         let hash = compute_hash(nw, ne, sw, se);
         self.inner.find_or_create(
             hash,
-            shard_idx,
+            shard,
             |slot| (slot.nw, slot.ne, slot.sw, slot.se) == (nw, ne, sw, se),
             |slot| unsafe {
                 (*slot).nw = nw;
@@ -183,7 +182,7 @@ impl<Meta: Default + Sync> NodeStore<Meta> {
     pub fn create_ref(&self, shard_idx: usize) -> NodeStoreRef<'_, Meta> {
         ShardedRef {
             base: self,
-            shard_idx,
+            shard: Shard { index: shard_idx, budget: None },
             length_shard: self.inner.shard(shard_idx),
         }
     }
@@ -257,7 +256,7 @@ impl<Meta: Default + Sync> NodeStoreRef<'_, Meta> {
     pub fn find_or_create_leaf_from_parts(&self, nw: u16, ne: u16, sw: u16, se: u16) -> Idx {
         let (result, inserted) =
             self.base
-                .find_or_create_leaf_from_parts_inner(self.shard_idx, nw, ne, sw, se);
+                .find_or_create_leaf_from_parts_inner(&self.shard, nw, ne, sw, se);
         if inserted {
             self.length_shard.increment();
         }
@@ -267,7 +266,7 @@ impl<Meta: Default + Sync> NodeStoreRef<'_, Meta> {
     pub fn find_or_create_leaf_from_u64(&self, value: u64) -> Idx {
         let (result, inserted) = self
             .base
-            .find_or_create_leaf_from_u64_inner(self.shard_idx, value);
+            .find_or_create_leaf_from_u64_inner(&self.shard, value);
         if inserted {
             self.length_shard.increment();
         }
@@ -281,7 +280,7 @@ impl<Meta: Default + Sync> NodeStoreRef<'_, Meta> {
     pub fn find_or_create_node(&self, nw: Idx, ne: Idx, sw: Idx, se: Idx) -> Idx {
         let (result, inserted) =
             self.base
-                .find_or_create_node_inner(self.shard_idx, nw, ne, sw, se);
+                .find_or_create_node_inner(&self.shard, nw, ne, sw, se);
         if inserted {
             self.length_shard.increment();
         }
@@ -291,7 +290,7 @@ impl<Meta: Default + Sync> NodeStoreRef<'_, Meta> {
 
 impl<Meta: Default + Sync> NodeAccess<Meta> for NodeStoreRef<'_, Meta> {
     fn should_stop(&self) -> bool {
-        self.base.should_stop()
+        self.base.should_stop() || self.shard.budget.is_some_and(|budget| budget.full.load(Ordering::Relaxed))
     }
     fn get(&self, idx: Idx) -> &QuadTreeNode<Meta> {
         self.get(idx)
