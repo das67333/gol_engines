@@ -36,6 +36,7 @@
 //! Under same-key contention, only the first thread does the CAS; all
 //! others find their key on retry. No spinlock; no per-slot lock.
 
+use super::binode_cache::ChunkBudget;
 use super::super::sharded_statistics::{LengthShard, ShardedLength};
 use crossbeam::utils::CachePadded;
 use std::{
@@ -73,6 +74,10 @@ pub(crate) const RECYCLE_BATCH_SIZE: usize = CHUNK_SIZE as usize / 64;
 /// dependencies and results, including up to 13 inline base cases with one
 /// leaf allocation each; the reserve also covers the current pseudochild.
 const MAX_ALLOCS_PER_TASK: usize = 64;
+
+fn allocation_limit(capacity: usize, threads_cnt: usize) -> usize {
+    capacity.saturating_sub(threads_cnt.saturating_mul(MAX_ALLOCS_PER_TASK))
+}
 
 pub(super) fn chunk_id(idx: Idx) -> u32 {
     idx >> CHUNK_LOG2
@@ -225,6 +230,16 @@ impl ThreadState {
     }
 }
 
+/// A worker borrows its budget for the duration of one parallel update.
+pub(in crate::quadtree) struct Shard<'a> {
+    pub(super) index: usize,
+    pub(in crate::quadtree) budget: Option<&'a ChunkBudget<'a>>,
+}
+
+impl Shard<'_> {
+    pub(super) const MAIN: Self = Self { index: 0, budget: None };
+}
+
 /// Concurrent chained hashtable backed by per-thread node chunks.
 ///
 /// See module docs for the full design.
@@ -247,9 +262,10 @@ pub(crate) struct ConcurrentHashTable<E> {
     /// × `threads_cnt` so that the post-cancel allocation burst can complete
     /// without exceeding `capacity` or exhausting the chunks table.
     pub(super) length_limit: usize,
-    /// Maximum live entries, independent of bucket count. Capped to leave
-    /// address space for the reserved chunk and one partial chunk per thread.
-    pub(super) capacity: usize,
+    /// Current entry limit, including space for tasks already in flight.
+    capacity: usize,
+    /// Hard ceiling set by the chunk directory at construction.
+    max_capacity: usize,
 }
 
 // SAFETY:
@@ -261,6 +277,8 @@ pub(crate) struct ConcurrentHashTable<E> {
 unsafe impl<E: Sync> Sync for ConcurrentHashTable<E> {}
 
 impl<E: HashtableSlot> ConcurrentHashTable<E> {
+    pub(super) const CHUNK_BYTES: usize = CHUNK_SIZE as usize * size_of::<E>();
+
     /// Create a table with `2^cap_log2` buckets and a separate entry capacity,
     /// capped by what the chunks table can address.
     ///
@@ -304,11 +322,6 @@ impl<E: HashtableSlot> ConcurrentHashTable<E> {
         // Bucket count controls lookup cost; entry capacity controls cancellation.
         let capacity = entry_capacity.min(max_storage_nodes);
 
-        // Cancellation threshold: leaves room for in-flight post-cancel
-        // allocations.
-        let safety_margin = threads_cnt.saturating_mul(MAX_ALLOCS_PER_TASK);
-        let length_limit = capacity.saturating_sub(safety_margin);
-
         // Pre-allocate enough chunk slots to back `capacity` nodes plus per-
         // thread partial chunks plus the reserved chunk 0. Cap at the hard
         // ceiling.
@@ -335,8 +348,9 @@ impl<E: HashtableSlot> ConcurrentHashTable<E> {
             thread_states,
             length: ShardedLength::new(threads_cnt),
             recycled_batches: Mutex::new(Vec::new()),
-            length_limit,
+            length_limit: allocation_limit(capacity, threads_cnt),
             capacity,
+            max_capacity: capacity,
         }
     }
 
@@ -396,12 +410,12 @@ impl<E: HashtableSlot> ConcurrentHashTable<E> {
     ///
     /// Returns `(idx, was_inserted)`.
     ///
-    /// `shard_idx` selects the per-thread allocator (and matters only if
+    /// `shard` selects the per-thread allocator (and matters only if
     /// allocation occurs).
     pub(super) fn find_or_create(
         &self,
         hash: usize,
-        shard_idx: usize,
+        shard: &Shard<'_>,
         key_matches: impl Fn(&E) -> bool,
         init: impl FnOnce(*mut E),
     ) -> (Idx, bool) {
@@ -415,7 +429,7 @@ impl<E: HashtableSlot> ConcurrentHashTable<E> {
         }
 
         // Phase 2: allocate from this thread's pool; populate fields.
-        let new_idx = self.allocate(shard_idx);
+        let new_idx = self.allocate(shard);
         // SAFETY: the freshly-allocated slot is owned by this thread until
         // the publishing CAS in Phase 3.
         let new_ptr = self.get_uninit_mut(new_idx);
@@ -447,7 +461,7 @@ impl<E: HashtableSlot> ConcurrentHashTable<E> {
                         let entry = self.get(cur);
                         if key_matches(entry) {
                             // Lost the race; recycle our slot.
-                            self.deallocate(shard_idx, new_idx);
+                            self.deallocate(shard.index, new_idx);
                             return (cur, false);
                         }
                         cur = entry.next().load(Ordering::Acquire);
@@ -464,8 +478,8 @@ impl<E: HashtableSlot> ConcurrentHashTable<E> {
     /// Allocate a fresh `Idx` from the given thread's pool. Prefers the
     /// free list, then the current bump chunk, then a shared recycled batch.
     /// Claims a new chunk only when those sources are exhausted.
-    pub(super) fn allocate(&self, shard_idx: usize) -> Idx {
-        let ts = self.thread_state_mut(shard_idx);
+    fn allocate(&self, shard: &Shard<'_>) -> Idx {
+        let ts = self.thread_state_mut(shard.index);
 
         // Free list first.
         if ts.free_list_head != NULL_IDX {
@@ -493,6 +507,9 @@ impl<E: HashtableSlot> ConcurrentHashTable<E> {
 
         // Claim a new chunk.
         self.claim_chunk(ts);
+        if let Some(budget) = shard.budget {
+            budget.check();
+        }
         let off = ts.next_offset_in_chunk;
         ts.next_offset_in_chunk = off + 1;
         encode_idx(ts.current_chunk_id, off)
@@ -566,25 +583,31 @@ impl<E: HashtableSlot> ConcurrentHashTable<E> {
         self.recycled_batches.get_mut().unwrap().clear();
     }
 
-    pub(super) fn bytes_total(&self) -> usize {
+    pub(super) fn chunk_bytes(&self) -> usize {
+        // Chunk 0 is the null sentinel. Recycled slots still occupy storage.
         let next = self.next_chunk_id.load(Ordering::Relaxed) as usize;
-        // Chunks 1..next have been claimed and have allocated storage.
-        // Chunk 0 is reserved (no storage).
-        let chunk_storage = next.saturating_sub(1) * CHUNK_SIZE as usize * std::mem::size_of::<E>();
+        (next - 1) * Self::CHUNK_BYTES
+    }
+
+    pub(super) fn bytes_total(&self) -> usize {
         let chunks_table = self.chunks.len() * std::mem::size_of::<Chunk<E>>();
         let buckets = self.buckets.len() * std::mem::size_of::<AtomicU32>();
         let thread_states =
             self.thread_states.len() * std::mem::size_of::<CachePadded<UnsafeCell<ThreadState>>>();
         let recycled =
             self.recycled_batches.lock().unwrap().capacity() * std::mem::size_of::<Idx>();
-        chunk_storage + chunks_table + buckets + thread_states + recycled
+        self.chunk_bytes() + chunks_table + buckets + thread_states + recycled
     }
 
     pub(super) fn len(&self) -> usize {
         self.length.len_exact()
     }
 
-    /// Entry capacity after applying the chunk-table addressability bound.
+    pub(super) fn set_byte_limit(&mut self, bytes: usize) {
+        self.capacity = (bytes / size_of::<E>()).min(self.max_capacity);
+        self.length_limit = allocation_limit(self.capacity, self.thread_states.len());
+    }
+
     pub(super) fn capacity(&self) -> usize {
         self.capacity
     }

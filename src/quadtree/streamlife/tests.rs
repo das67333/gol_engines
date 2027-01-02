@@ -4,15 +4,48 @@ const SEED: u64 = 42;
 #[test]
 fn capacity_plan_respects_memory_budget() {
     for mib in [1, 4, 8 * 1024, 20 * 1024, 32 * 1024, 48 * 1024, 64 * 1024, 128 * 1024] {
-        let (node_log, node_capacity, cache_log, cache_capacity) = StreamLifeEngine::capacity_plan(mib);
-        assert!(node_capacity >= 1usize << node_log);
-        assert!(cache_capacity >= 1usize << cache_log);
+        let (node_log, cache_log, entries) = StreamLifeEngine::capacity_plan(mib);
         let bucket_bytes = std::mem::size_of::<std::sync::atomic::AtomicU32>() as u64;
-        let bytes = bucket_bytes * ((1u64 << node_log) + (1u64 << cache_log))
-            + node_capacity as u64 * std::mem::size_of::<QuadTreeNode<LaneMask>>() as u64
-            + cache_capacity as u64 * std::mem::size_of::<CacheEntry>() as u64;
-        assert!(bytes <= u64::from(mib) << 20);
+        let bytes = bucket_bytes * ((1u64 << node_log) + (1u64 << cache_log)) + entries as u64;
+        assert_eq!(bytes, u64::from(mib) << 20);
     }
+}
+
+#[test]
+fn either_table_can_use_most_of_the_entry_budget() {
+    let mut engine = StreamLifeEngine::new(24, 1);
+    let bytes = engine.entry_budget;
+    let node_bytes = size_of::<QuadTreeNode<LaneMask>>();
+    let pair_bytes = size_of::<CacheEntry>();
+    let mem = &engine.base.mem;
+    // Grow both tables beyond their first chunk before filling the pair cache.
+    let inputs: Vec<_> = (0..bytes / node_bytes / 10)
+        .map(|i| {
+            let leaf = mem.find_or_create_leaf_from_u64(i as u64);
+            mem.find_or_create_node(leaf, leaf, leaf, leaf)
+        })
+        .collect();
+    for i in 0..=bytes / pair_bytes {
+        engine.bicache.entry((inputs[i / inputs.len()], inputs[i % inputs.len()]));
+        if engine.should_stop() { break; }
+    }
+    assert!(engine.should_stop());
+    let used = engine.bicache.len() * pair_bytes;
+    assert!(used > bytes / 2);
+    assert!(used + mem.len() * node_bytes <= bytes);
+
+    engine.collect_preserving_work(&[(engine.base.root, engine.base.size_log2)]);
+    assert!(engine.base.mem.capacity() * node_bytes + engine.bicache.capacity() * pair_bytes <= bytes);
+    assert!(!engine.should_stop());
+
+    // Clearing the pair table returns its chunks to the shared budget.
+    engine.run_gc();
+    for i in 1..=bytes / node_bytes {
+        engine.base.mem.find_or_create_leaf_from_u64(i as u64);
+        if engine.base.mem.exceeds_load_factor() { break; }
+    }
+    assert!(engine.base.mem.exceeds_load_factor());
+    assert!(engine.base.mem.len() * node_bytes > bytes / 2);
 }
 
 #[test]
