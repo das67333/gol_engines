@@ -43,7 +43,7 @@ impl BinodeCache {
         self.mark_levels(nodes, node_slots, self.inner.length_limit / 2)
     }
 
-    pub(super) fn mark_levels(&self, nodes: &Nodes, mut remaining: usize, pair_slots: usize) -> Option<u32> {
+    fn mark_levels(&self, nodes: &Nodes, mut remaining: usize, pair_slots: usize) -> Option<u32> {
         if remaining == 0 {
             return None;
         }
@@ -177,3 +177,6 @@ impl LevelMarker<'_> {
         count
     }
 }
+
+#[cfg(test)]
+mod tests;

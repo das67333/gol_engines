@@ -226,6 +226,3 @@ impl BinodeCacheRef<'_> {
         self.base.inner.exceeds_load_factor()
     }
 }
-
-#[cfg(test)]
-mod tests;

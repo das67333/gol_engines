@@ -1153,19 +1153,14 @@ fn handle_bi_dependency(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::victim_probe_order;
-
-    #[test]
-    fn victim_probe_order_covers_other_workers_once() {
-        for worker_count in [1, 2, 3, 4, 8, 16, 31, 64] {
-            for thread_idx in 0..worker_count {
-                let mut probe_order = victim_probe_order(worker_count, thread_idx);
-                probe_order.sort_unstable();
-                let other_workers: Vec<_> = (0..worker_count).filter(|&i| i != thread_idx).collect();
-                assert_eq!(probe_order, other_workers);
-            }
+#[test]
+fn victim_probe_order_covers_other_workers_once() {
+    for worker_count in [1, 2, 3, 4, 8, 16, 31, 64] {
+        for thread_idx in 0..worker_count {
+            let mut probe_order = victim_probe_order(worker_count, thread_idx);
+            probe_order.sort_unstable();
+            let other_workers: Vec<_> = (0..worker_count).filter(|&i| i != thread_idx).collect();
+            assert_eq!(probe_order, other_workers);
         }
     }
 }

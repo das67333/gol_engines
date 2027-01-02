@@ -1,5 +1,4 @@
 use super::*;
-use std::sync::atomic::Ordering::Relaxed;
 
 #[test]
 fn retained_transitions_keep_their_structure_and_drop_unrooted_results() {
